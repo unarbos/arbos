@@ -11,6 +11,7 @@ extension AppModel {
         waitlistPosition = DebugHooks.fixtureWaitlist
         // The signed-in user (D79 initials at home and in Settings; reactions need `myUserId`).
         setFixtureUser(AuthUser(id: "fx-me", login: "jacob", name: "Jacob Steeves"))
+        setFixtureCredits(Credits(balanceUsd: 12.4, grantedUsd: 25, spentUsd: 12.6, spentTodayUsd: 1.6, dailyCapUsd: nil))
         let now = nowMs()
         let comms = Project(id: "fx-comms", name: "Comms", icon: "Co", color: "#1084FE", state: .awake, stateSince: now - 3_600_000,
                             stateDetail: nil, model: "anthropic/claude-haiku-5.5", effort: .low, spendTodayUsd: 0.4, spendCapUsd: 25)
@@ -38,6 +39,18 @@ extension AppModel {
             applyOpenServerHook()
         }
     }
+
+    /// Settings › Credits › Add credits (`ARBOS_SETTINGS_PAGE=deposit`): one deposit in each state.
+    /// The addresses are Substrate's well-known development accounts.
+    static let fixtureDeposits = DepositInfo(
+        address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+        linked: "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+        deposits: [
+            .init(block: 7_204_118, rao: 30_000_000, usd: nil, creditedAt: nil, held: false),
+            .init(block: 7_203_871, rao: 50_000_000, usd: 15.43, creditedAt: 1, held: false),
+            .init(block: 7_198_402, rao: 25_000_000_000, usd: nil, creditedAt: nil, held: true),
+        ],
+        taoUsd: 308.52)
 
     /// Three servers for the home list's Servers segment (D88 servers otherwise come from the
     /// relay only). No Matrix rows: the preview falls back to the server's own line.

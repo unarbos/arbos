@@ -78,6 +78,75 @@ enum ChequeCashing: Equatable {
     case refused(String)
 }
 
+/// `GET /me/credits/deposit`: where to send TAO for credits, the address this account is credited
+/// from, and its deposits. Pure: everything the Add credits page shows is worked out here.
+struct DepositInfo: Decodable, Equatable {
+    struct Deposit: Decodable, Equatable {
+        let block: Int64
+        /// 1e-9 TAO.
+        let rao: Int64
+        /// What it was credited at; nil until credited.
+        let usd: Double?
+        let creditedAt: Int64?
+        /// Above the relay's review cap: a person grants it by hand.
+        let held: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case block, rao, usd, held
+            case creditedAt = "credited_at"
+        }
+
+        enum Status: String {
+            case waiting = "Waiting for the network"
+            case credited = "Credited"
+            case held = "Held for review"
+        }
+
+        var status: Status { creditedAt != nil ? .credited : held ? .held : .waiting }
+        var tao: String { DepositInfo.tao(rao: rao) }
+    }
+
+    let address: String
+    /// The address this account linked, or nil.
+    let linked: String?
+    /// Newest first.
+    let deposits: [Deposit]
+    /// A quote at most a minute old; nil while the relay has no price.
+    let taoUsd: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case address, linked, deposits
+        case taoUsd = "tao_usd"
+    }
+
+    static let pollSeconds: Double = 5
+    /// How long after the address was copied a deposit is looked for.
+    static let copyWindow: TimeInterval = 180
+
+    /// The quote, or nil when there is none or it is not a price.
+    var price: Double? { taoUsd.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } }
+
+    static func tao(rao: Int64) -> String { walletFormatTao(rao: String(rao)) }
+    static func dollars(_ usd: Double) -> String { String(format: "$%.2f", usd) }
+
+    /// "≈ $9.26" for an amount in rao; nil with no price, never a guess.
+    func usd(rao: Int64) -> String? {
+        price.map { "≈ " + Self.dollars(Double(rao) / 1e9 * $0) }
+    }
+
+    /// "0.0324 τ": the TAO that `usd` buys at the quote.
+    func tao(usd: Double) -> String? {
+        price.map { String(format: "%.4f τ", usd / $0) }
+    }
+
+    /// Ask the relay again? Only while a deposit is waiting, or shortly after the address was
+    /// copied (the person is probably sending now).
+    func shouldPoll(copiedAt: Date?, now: Date) -> Bool {
+        deposits.contains { $0.status == .waiting }
+            || copiedAt.map { now.timeIntervalSince($0) < Self.copyWindow } == true
+    }
+}
+
 /// Keychain items for the wallet. The phrase syncs through iCloud Keychain; the Matrix store
 /// key never leaves this device.
 enum WalletVault {
@@ -179,6 +248,21 @@ extension RelayAPI {
         _ = try await request("DELETE", "/me/wallet")
     }
 
+    /// `GET /me/credits/deposit`, or nil when this relay takes no deposits (404). What the relay
+    /// says is checked before any of it is shown: the address is one, no amount is negative.
+    func deposits() async throws -> DepositInfo? {
+        do {
+            let info = try await decode(DepositInfo.self, "GET", "/me/credits/deposit")
+            guard (try? walletCheckAddress(address: info.address)) == info.address,
+                  info.deposits.allSatisfy({ $0.rao >= 0 }) else {
+                throw RelayError(status: 0, message: "The relay returned an unreadable DepositInfo")
+            }
+            return info
+        } catch let e as RelayError where e.status == 404 {
+            return nil
+        }
+    }
+
     /// Someone's linked address, or nil when they have not turned payments on.
     func wallet(of userId: String) async throws -> String? {
         do {
@@ -193,6 +277,14 @@ extension AppModel {
     var walletPhrase: String? { user.flatMap { WalletVault.phrase(user: $0.id) } }
 
     var walletAddressValue: String? { walletPhrase.flatMap { try? walletAddress(phrase: $0) } }
+
+    /// Where to send TAO for credits and this account's deposits; nil when the relay takes none.
+    func loadDeposits() async throws -> DepositInfo? {
+        #if DEBUG || ARBOS_FIXTURE
+        if isFixture { return AppModel.fixtureDeposits }
+        #endif
+        return try await accountWork()?.api.deposits()
+    }
 
     /// Right after the Matrix client starts. The phrase on this device opens (or, on the
     /// account's first device, sets up) the key backup. With no phrase: the first device makes

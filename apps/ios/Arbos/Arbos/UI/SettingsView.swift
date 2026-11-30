@@ -135,7 +135,7 @@ struct SettingsView: View {
         _showTextSizePage = State(initialValue: landing == "textsize")
         _showConnectorsPage = State(initialValue: landing == "connectors")
         _showMachinePage = State(initialValue: landing == "machine" || landing == "machine-expanded")
-        _showCreditsPage = State(initialValue: landing == "credits")
+        _showCreditsPage = State(initialValue: landing == "credits" || landing == "deposit")
         _showNotificationsPage = State(initialValue: landing == "notifications")
         _showPrivacyPage = State(initialValue: landing == "privacy")
         _showAboutPage = State(initialValue: landing == "about")
@@ -692,6 +692,11 @@ struct CreditsPage: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.theme) private var theme
     @State private var showTopUpFeedback = false
+    /// Nil until the relay says it takes TAO deposits; a relay that does not (404) never shows
+    /// the row.
+    @State private var deposits: DepositInfo?
+    /// Rig: `ARBOS_SETTINGS_PAGE=deposit` lands on Add credits.
+    @State private var showDeposit = DebugHooks.settingsPage == "deposit"
 
     var body: some View {
         let origin = SettingsOrigin(model)
@@ -709,6 +714,10 @@ struct CreditsPage: View {
                 SettingsGroup { SettingsValueRow("Balance", value: "Not available yet") }
             }
             SettingsGroup {
+                if deposits != nil {
+                    SettingsActionRow(title: "Add credits") { showDeposit = true }
+                        .accessibilityIdentifier("credits-add")
+                }
                 SettingsActionRow(title: "Request a top-up") {
                     guard origin.accepts(model, allowUnpaired: true) else { return }
                     FeedbackCenter.shared.context = FeedbackCenter.Context(screen: "credits")
@@ -717,6 +726,8 @@ struct CreditsPage: View {
                 }
             }
         }
+        .task { deposits = try? await model.loadDeposits() }
+        .navigationDestination(isPresented: $showDeposit) { DepositPage(info: deposits) }
         .sheet(isPresented: $showTopUpFeedback) {
             FeedbackSheet()
                 .environmentObject(model)

@@ -92,6 +92,7 @@
 		A11B0000000000000000A004 /* LibraryListTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11B0000000000000000A003 /* LibraryListTests.swift */; };
 		A1AC0E00000000000000A002 /* MachineMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1AC0E00000000000000A001 /* MachineMetrics.swift */; };
 		A1AC0E00000000000000A004 /* MachineMetricsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1AC0E00000000000000A003 /* MachineMetricsTests.swift */; };
+		A1DE90517000000000000002 /* DepositInfoTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1DE90517000000000000001 /* DepositInfoTests.swift */; };
 		A15EC9000000000000000004 /* AgentPickerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A15EC9000000000000000003 /* AgentPickerTests.swift */; };
 		A15EC9000000000000000104 /* SecretHandoffTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A15EC9000000000000000103 /* SecretHandoffTests.swift */; };
 		A1A9D0000000000000000004 /* AgentIdentityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1A9D0000000000000000003 /* AgentIdentityTests.swift */; };
@@ -385,6 +386,7 @@
 		A11B0000000000000000A003 /* LibraryListTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryListTests.swift; sourceTree = "<group>"; };
 		A1AC0E00000000000000A001 /* MachineMetrics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MachineMetrics.swift; sourceTree = "<group>"; };
 		A1AC0E00000000000000A003 /* MachineMetricsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MachineMetricsTests.swift; sourceTree = "<group>"; };
+		A1DE90517000000000000001 /* DepositInfoTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DepositInfoTests.swift; sourceTree = "<group>"; };
 		A15EC9000000000000000003 /* AgentPickerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentPickerTests.swift; sourceTree = "<group>"; };
 		A15EC9000000000000000103 /* SecretHandoffTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretHandoffTests.swift; sourceTree = "<group>"; };
 		A1A9D0000000000000000003 /* AgentIdentityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentIdentityTests.swift; sourceTree = "<group>"; };
@@ -818,6 +820,7 @@
 				A1C0B10000000000000000B1 /* MessagePasteboardTests.swift */,
 				A11B0000000000000000A003 /* LibraryListTests.swift */,
 				A1AC0E00000000000000A003 /* MachineMetricsTests.swift */,
+				A1DE90517000000000000001 /* DepositInfoTests.swift */,
 				A15A00000000000000000012 /* ReactionToggleTests.swift */,
 				A15A00000000000000000050 /* ReactionPickTests.swift */,
 				A15C0000000000000000000A /* SessionRoomTests.swift */,
@@ -1251,6 +1254,7 @@
 				A1C0B10000000000000000B2 /* MessagePasteboardTests.swift in Sources */,
 				A11B0000000000000000A004 /* LibraryListTests.swift in Sources */,
 				A1AC0E00000000000000A004 /* MachineMetricsTests.swift in Sources */,
+				A1DE90517000000000000002 /* DepositInfoTests.swift in Sources */,
 				A15C0000000000000000000B /* SessionRoomTests.swift in Sources */,
 				A1C1E00000000000000000B2 /* PresenceRowTests.swift in Sources */,
 				A1B7A11E00000000000000B2 /* WorkingSpinnerTests.swift in Sources */,
