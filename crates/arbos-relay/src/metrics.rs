@@ -53,6 +53,9 @@ const MODEL_SECONDS: &str = "arbos_relay_model_response_seconds";
 const BOX_DROPPED: &str = "arbos_relay_box_scrape_dropped_lines_total";
 const DB_WRITER_WAIT: &str = "arbos_relay_db_writer_wait_seconds";
 const TOKENS: &str = "arbos_relay_tokens_total";
+const PROVIDER_BALANCE: &str = "arbos_relay_provider_balance_usd";
+const PROVIDER_BALANCE_READ: &str = "arbos_relay_provider_balance_timestamp_seconds";
+const PROVIDER_BALANCE_LOW: &str = "arbos_relay_provider_balance_low_usd";
 /// The meter's four disjoint buckets, in the order `usage` rows store them.
 const TOKEN_KINDS: [&str; 4] = ["input", "output", "cache_read", "cache_write"];
 
@@ -80,9 +83,12 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     (ROOM_PUSHES, "counter", "Room pushes by result (stored, dup, refused)."),
     (ROOM_PUSH_REFUSALS, "counter", "Refused room pushes by refusal code."),
     ("arbos_relay_notifications_total", "counter", "Device notifications by outcome."),
-    (MODEL_REQUESTS, "counter", "Upstream model calls by provider and status class (2xx..5xx, unreachable)."),
+    (MODEL_REQUESTS, "counter", "Upstream model calls by provider, status class (2xx..5xx, unreachable) and status (401, 402, 403, 429, other)."),
     (MODEL_SECONDS, "histogram", "Time for the model provider to answer with response headers."),
     (TOKENS, "counter", "Tokens the proxy metered, by kind (input, output, cache_read, cache_write)."),
+    (PROVIDER_BALANCE, "gauge", "Prepaid balance the relay last read at a model provider."),
+    (PROVIDER_BALANCE_READ, "gauge", "Unix time the balance was last read; 0 until the first read."),
+    (PROVIDER_BALANCE_LOW, "gauge", "Balance under which the relay warns (ARBOS_PROVIDER_LOW_BALANCE_USD)."),
     ("arbos_relay_spend_today_usd", "gauge", "Relay-wide debits since 00:00 UTC, machine cost excluded."),
     ("arbos_relay_spend_daily_cap_usd", "gauge", "Global daily spend cap; reaching it trips the kill switch."),
     ("arbos_relay_kill_switch", "gauge", "1 while the kill switch is on (every spend is refused)."),
@@ -219,16 +225,30 @@ pub fn room_push_refused(code: &str) {
 }
 
 /// One upstream model call: the provider's status, or `None` when it could not be reached.
-/// The provider is read from the upstream URL the relay chose, never from the request.
-pub fn model_request(url: &str, status: Option<u16>, took: Duration) {
+/// The provider is read from `upstream`, the subnet's name or the URL the relay chose, never
+/// from the request. `status` names the refusals an alert tells apart (no key, no money, rate
+/// limit) and nothing else: the code is the provider's word, so it is not a label as it comes.
+pub fn model_request(upstream: &str, status: Option<u16>, took: Duration) {
     let provider = ["openrouter", "anthropic", "openai", "saygm", "engy"]
         .into_iter()
-        .find(|p| url.contains(p))
+        .find(|p| upstream.contains(p))
         .unwrap_or("other");
     let class = status.map_or_else(|| "unreachable".to_owned(), |s| format!("{}xx", s / 100));
+    let code = match status {
+        Some(401) => "401",
+        Some(402) => "402",
+        Some(403) => "403",
+        Some(429) => "429",
+        _ => "other",
+    };
     add(
         MODEL_REQUESTS,
-        format!("{},{}", label("provider", provider), label("class", &class)),
+        format!(
+            "{},{},{}",
+            label("provider", provider),
+            label("class", &class),
+            label("status", code)
+        ),
         1.0,
     );
     if status.is_some() {
@@ -253,6 +273,103 @@ pub fn model_usage(box_user: Option<&str>, tokens: [i64; 4], usd: f64) {
     u.calls += 1.0;
     if usd.is_finite() && usd > 0.0 {
         u.usd += usd;
+    }
+}
+
+/// A prepaid provider's balance as the relay last read it.
+#[derive(Default)]
+struct Balance {
+    usd: Option<f64>,
+    /// Unix seconds of the last read that worked; 0 until the first.
+    read_at: f64,
+    low_usd: f64,
+    low: bool,
+    unread: bool,
+}
+
+static PROVIDER_BALANCES: Mutex<BTreeMap<&'static str, Balance>> = Mutex::new(BTreeMap::new());
+
+/// Where a provider answers its balance to the inference key. Engy's takes a management token
+/// the relay does not hold, so it has no balance here.
+const BALANCE_PATHS: [(&str, &str); 1] = [("saygm", "/v1/credits")];
+const BALANCE_EVERY: Duration = Duration::from_secs(60);
+const BALANCE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The reply is a few hundred bytes of JSON.
+const BALANCE_BODY_MAX: usize = 64 * 1024;
+
+/// The balance in a `/v1/credits` reply: `balance.nano_usd`, an integer. The reply is a third
+/// party's: anything else, or more than a billion dollars either way, is no reading.
+fn balance_usd(body: &[u8]) -> Option<f64> {
+    let reply: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let nano = reply.get("balance")?.get("nano_usd")?.as_i64()?;
+    (nano.unsigned_abs() <= 1_000_000_000_000_000_000).then_some(nano as f64 / 1e9)
+}
+
+async fn read_balance(subnet: &crate::state::Subnet, path: &str) -> Option<f64> {
+    let url = format!("{}{path}", subnet.base.trim_end_matches('/'));
+    let read = async {
+        let r = crate::proxy::subnet_http()
+            .get(url)
+            .bearer_auth(&subnet.key);
+        let mut r = r.send().await.ok()?.error_for_status().ok()?;
+        let mut body = Vec::new();
+        while let Some(chunk) = r.chunk().await.ok()? {
+            if body.len() + chunk.len() > BALANCE_BODY_MAX {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        balance_usd(&body)
+    };
+    tokio::time::timeout(BALANCE_TIMEOUT, read).await.ok()?
+}
+
+/// Read one provider's balance. A read that fails keeps the last balance and leaves its time
+/// where it was, so the age is what an alert reads. Each change (low, recovered, unreadable) is
+/// logged once, not once a poll, and never with the key or the provider's reply.
+async fn poll_balance(subnet: &crate::state::Subnet, path: &str, low_usd: f64) {
+    let read = read_balance(subnet, path).await;
+    let provider = subnet.name;
+    let mut all = locked(&PROVIDER_BALANCES);
+    let b = all.entry(provider).or_default();
+    b.low_usd = low_usd;
+    let Some(usd) = read else {
+        if !std::mem::replace(&mut b.unread, true) {
+            tracing::warn!(provider, "provider balance could not be read");
+        }
+        return;
+    };
+    b.unread = false;
+    b.usd = Some(usd);
+    b.read_at = arbos_core::ids::now_ms() as f64 / 1000.0;
+    let low = usd < low_usd;
+    if low != std::mem::replace(&mut b.low, low) {
+        if low {
+            tracing::warn!(provider, usd, low_usd, "provider balance is low");
+        } else {
+            tracing::warn!(provider, usd, low_usd, "provider balance recovered");
+        }
+    }
+}
+
+/// Keep the balance of every prepaid provider the relay holds a key for (`cfg.subnets` lists
+/// only those). Started with or without the metrics listener: the log lines stand on their own.
+pub fn spawn_provider_balances(state: &AppState) {
+    let low_usd = std::env::var("ARBOS_PROVIDER_LOW_BALANCE_USD")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(50.0);
+    for subnet in state.cfg.subnets.iter().cloned() {
+        let Some((_, path)) = BALANCE_PATHS.iter().find(|(name, _)| *name == subnet.name) else {
+            continue;
+        };
+        tokio::spawn(async move {
+            loop {
+                poll_balance(&subnet, path, low_usd).await;
+                tokio::time::sleep(BALANCE_EVERY).await;
+            }
+        });
     }
 }
 
@@ -825,6 +942,12 @@ fn line(out: &mut String, name: &str, labels: &str, value: f64) {
 pub fn render(state: &AppState) -> String {
     let mut series = gauges(state);
     series.extend(locked(&SAMPLED).iter().cloned());
+    for (provider, b) in locked(&PROVIDER_BALANCES).iter() {
+        let labels = label("provider", provider);
+        series.extend(b.usd.map(|usd| (PROVIDER_BALANCE, labels.clone(), usd)));
+        series.push((PROVIDER_BALANCE_READ, labels.clone(), b.read_at));
+        series.push((PROVIDER_BALANCE_LOW, labels, b.low_usd));
+    }
     let counters = locked(&COUNTERS).clone();
     series.extend(counters.into_iter().map(|((n, l), v)| (n, l, v)));
     let histograms = locked(&HISTOGRAMS).clone();
@@ -1030,8 +1153,8 @@ mod tests {
         assert!(after["arbos_relay_room_pushes_total{result=\"stored\"}"] >= 1.0);
         assert!(after["arbos_relay_room_push_refusals_total{code=\"not_yours\"}"] >= 1.0);
         let models = |labels: &str| after[&format!("{MODEL_REQUESTS}{{{labels}}}")];
-        assert!(models("provider=\"openrouter\",class=\"4xx\"") >= 1.0);
-        assert!(models("provider=\"anthropic\",class=\"unreachable\"") >= 1.0);
+        assert!(models("provider=\"openrouter\",class=\"4xx\",status=\"429\"") >= 1.0);
+        assert!(models("provider=\"anthropic\",class=\"unreachable\",status=\"other\"") >= 1.0);
         assert_eq!(after["arbos_relay_spend_today_usd"], 0.0);
         assert_eq!(after["arbos_relay_spend_daily_cap_usd"], 500.0);
         assert_eq!(after["arbos_relay_kill_switch"], 0.0);
@@ -1549,6 +1672,141 @@ arbos_agentd_turn_duration_seconds_bucket{le=\"2.5\"} 1
     /// The proxy counts a call on its way out, and times it before it is charged. A panic that
     /// poisoned a metrics lock must not make the next count, or the next scrape, panic too.
     /// The assertions are on the fleet counters and the histogram, which no sampler prunes.
+    #[test]
+    fn a_balance_is_an_integer_of_nano_dollars_or_no_reading() {
+        let good = br#"{"object":"credit_balance","balance":{"usd":"9.996136101","nano_usd":9996136101},"spent":{"usd":"0.003863899","nano_usd":3863899}}"#;
+        assert_eq!(balance_usd(good), Some(9.996136101));
+        assert_eq!(balance_usd(br#"{"balance":{"nano_usd":0}}"#), Some(0.0));
+        // Overdrawn is a reading, and the one that matters most.
+        assert_eq!(
+            balance_usd(br#"{"balance":{"nano_usd":-5000000000}}"#),
+            Some(-5.0)
+        );
+        for odd in [
+            r#"{"balance":{"usd":"9.99"}}"#,
+            r#"{"spent":{"nano_usd":1}}"#,
+            r#"{"balance":{"nano_usd":"9996136101"}}"#,
+            r#"{"balance":{"nano_usd":9.5}}"#,
+            r#"{"balance":{"nano_usd":null}}"#,
+            r#"{"balance":{"nano_usd":2000000000000000000}}"#,
+            r#"{"balance":{"nano_usd":-9223372036854775808}}"#,
+            r#"{"balance":{"nano_usd":1e30}}"#,
+            r#"{"balance":{"nano_usd":99999999999999999999999999}}"#,
+            r#"{"balance":9996136101}"#,
+            "[]",
+            "",
+            "not json",
+        ] {
+            assert_eq!(balance_usd(odd.as_bytes()), None, "{odd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_balance_is_read_and_a_failed_read_keeps_it_and_its_time() {
+        use std::sync::atomic::AtomicU8;
+        // 0: a good reply, 1: a 500, 2: a 200 that is not a balance, 3: a redirect to a good one.
+        static MODE: AtomicU8 = AtomicU8::new(0);
+        let good = || {
+            axum::Json(serde_json::json!({"balance": {"usd": "9.5", "nano_usd": 9_500_000_000i64}}))
+        };
+        let credits = move |headers: axum::http::HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer balance-key");
+            match MODE.load(Ordering::Relaxed) {
+                0 => good().into_response(),
+                1 => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                2 => {
+                    axum::Json(serde_json::json!({"balance": {"nano_usd": "lots"}})).into_response()
+                }
+                _ => axum::response::Redirect::temporary("/elsewhere").into_response(),
+            }
+        };
+        let app = Router::new()
+            .route("/v1/credits", get(credits))
+            .route("/elsewhere", get(move || async move { good() }));
+        let upstream = serve_on_loopback(app).await;
+        let subnet = crate::state::Subnet {
+            name: "saygm",
+            base: format!("http://{upstream}/"),
+            key: "balance-key".into(),
+            models: Default::default(),
+        };
+        let state = test_state(AuthMode::Github);
+        let read = || {
+            let m = parse(&render(&state));
+            let of = |name: &str| m.get(&format!("{name}{{provider=\"saygm\"}}")).copied();
+            (
+                of(PROVIDER_BALANCE),
+                of(PROVIDER_BALANCE_READ),
+                of(PROVIDER_BALANCE_LOW),
+            )
+        };
+        let flags = || {
+            let all = locked(&PROVIDER_BALANCES);
+            (all["saygm"].low, all["saygm"].unread)
+        };
+        assert_eq!(read(), (None, None, None), "off until a provider is polled");
+
+        poll_balance(&subnet, "/v1/credits", 50.0).await;
+        let (usd, at, low) = read();
+        assert_eq!((usd, low), (Some(9.5), Some(50.0)));
+        let at = at.unwrap();
+        assert!(at > 1.7e9, "a unix time: {at}");
+        assert_eq!(flags(), (true, false), "9.5 is under 50");
+
+        // Nothing that is not a balance moves the gauge or its time: the age is the alert.
+        for mode in [1, 2, 3] {
+            MODE.store(mode, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            poll_balance(&subnet, "/v1/credits", 50.0).await;
+            assert_eq!(read(), (Some(9.5), Some(at), Some(50.0)), "mode {mode}");
+            assert_eq!(flags(), (true, true), "mode {mode}");
+        }
+
+        MODE.store(0, Ordering::Relaxed);
+        poll_balance(&subnet, "/v1/credits", 5.0).await;
+        let (usd, again, low) = read();
+        assert_eq!((usd, low), (Some(9.5), Some(5.0)));
+        assert!(again.unwrap() > at);
+        assert_eq!(flags(), (false, false), "recovered: 9.5 is over 5");
+    }
+
+    #[tokio::test]
+    async fn a_402_from_a_subnet_provider_is_counted_as_its_own() {
+        let refuse = || async { (axum::http::StatusCode::PAYMENT_REQUIRED, "no credit") };
+        let upstream = serve_on_loopback(
+            Router::new().route("/v1/chat/completions", axum::routing::post(refuse)),
+        )
+        .await;
+        let mut state = test_state(AuthMode::Github);
+        let mut cfg = (*state.cfg).clone();
+        // The base names no provider: the label is the subnet's name, not a guess from the URL.
+        cfg.subnets = vec![crate::state::Subnet {
+            name: "engy",
+            base: format!("http://{upstream}"),
+            key: "engy-key".into(),
+            models: Default::default(),
+        }];
+        state.cfg = std::sync::Arc::new(cfg);
+        let series = format!("{MODEL_REQUESTS}{{provider=\"engy\",class=\"4xx\",status=\"402\"}}");
+        let count = || parse(&render(&state)).get(&series).copied().unwrap_or(0.0);
+        let before = count();
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-arbos-project", "p".parse().unwrap());
+        let res = crate::proxy::openai(
+            State(state.clone()),
+            crate::auth::Principal::Admin,
+            axum::extract::Path("chat/completions".into()),
+            headers,
+            r#"{"model":"engy/glm-5.3","messages":[]}"#.into(),
+        )
+        .await;
+        assert_eq!(res.status(), 402);
+        assert_eq!(count(), before + 1.0);
+        let text = render(&state);
+        assert!(!text.contains("glm-5.3") && !text.contains("engy-key"));
+    }
+
     #[test]
     fn counting_survives_poisoned_locks() {
         fn poison<T: Send>(m: &'static Mutex<T>) {

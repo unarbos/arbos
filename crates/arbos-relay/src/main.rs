@@ -464,6 +464,7 @@ async fn main() -> anyhow::Result<()> {
     channels::spawn_pollers(state.clone()).await;
     credits::spawn_meter(state.clone()).await;
     deposits::spawn_watcher(state.clone()).await;
+    metrics::spawn_provider_balances(&state);
     fleet::spawn_fleet_tasks(state.clone()).await;
     boxes::spawn_always_on(state.clone()).await;
     boxd::spawn_idle_sleeper(state.clone()).await;

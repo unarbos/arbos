@@ -183,6 +183,59 @@ groups:
         annotations:
           summary: "{{ $value | humanizePercentage }} of model calls fail at the provider (5xx or no answer)."
 
+      # The two above are shares of all traffic over 6 calls a minute. On 2026-11-28 the one provider
+      # answered 402 to every call for 36 hours, at two calls a minute, and neither could page. These
+      # two are per provider and have no such floor.
+      #
+      # 402 is the provider saying its account has no credit. No ordinary request earns one, so one
+      # in five minutes is enough, and it pages two minutes later.
+      - alert: ModelProviderOutOfCredit
+        expr: sum by (provider) (increase(arbos_relay_model_requests_total{status="402"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.provider }} answers 402 (payment required) to model calls: its account is out of credit and calls to it fail until it is topped up."
+
+      # More than half of at least five calls: a revoked key (401, 403), a rate limit on the account
+      # (429), the provider down. A relay that is asked nothing is quiet.
+      - alert: ModelProviderRefusing
+        expr: >
+          sum by (provider) (rate(arbos_relay_model_requests_total{class!="2xx"}[5m])) / sum by (provider) (rate(arbos_relay_model_requests_total[5m])) > 0.5
+          and sum by (provider) (increase(arbos_relay_model_requests_total[5m])) >= 5
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of model calls to {{ $labels.provider }} fail (Fleet dashboard → Model calls per minute shows the status class)."
+
+      # A prepaid provider's balance, read by the relay once a minute (SayGM; Engy's is not readable
+      # with the relay's key). The threshold is the relay's ARBOS_PROVIDER_LOW_BALANCE_USD, exported
+      # with the balance so that it is set in one place.
+      - alert: ProviderBalanceLow
+        expr: arbos_relay_provider_balance_usd < arbos_relay_provider_balance_low_usd
+        labels:
+          severity: warning
+        annotations:
+          summary: "The {{ $labels.provider }} balance is ${{ $value | printf \"%.2f\" }}: top it up before model calls to it start failing."
+
+      - alert: ProviderBalanceNearlyEmpty
+        expr: arbos_relay_provider_balance_usd < arbos_relay_provider_balance_low_usd / 5
+        labels:
+          severity: critical
+        annotations:
+          summary: "The {{ $labels.provider }} balance is ${{ $value | printf \"%.2f\" }}, under a fifth of the low mark: top it up now or model calls to it fail."
+
+      # The time is 0 until the first read works, so a key that never could read the balance warns
+      # too. 8 minutes and for 2: ten minutes without a read, or two from a start that cannot read.
+      - alert: ProviderBalanceStale
+        expr: time() - arbos_relay_provider_balance_timestamp_seconds > 480
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The relay has not read the {{ $labels.provider }} balance for 10 minutes (its key or its balance endpoint): the balance alerts are blind."
+
       - alert: ModelSlow
         expr: histogram_quantile(0.95, sum by (le) (rate(arbos_relay_model_response_seconds_bucket[5m]))) > 30
         for: 10m
