@@ -91,8 +91,9 @@ impl Rate {
 /// metered at $0.30 instead of $3 and the spend caps saw a tenth of the money
 /// (feedback relay-model-pricing-2026-10-21).
 fn price(model: &str, prompt_tokens: i64) -> Rate {
-    let m = model.to_ascii_lowercase();
-    if m.contains("fable-5.1") {
+    // A subnet writes a version with a dash (`claude-haiku-5-5`), OpenRouter with a dot.
+    let m = model.to_ascii_lowercase().replace('.', "-");
+    if m.contains("fable-5-1") {
         return Rate {
             input: 10.0,
             output: 50.0,
@@ -114,7 +115,7 @@ fn price(model: &str, prompt_tokens: i64) -> Rate {
     if m.contains("sonnet") {
         return Rate::anthropic(2.0, 10.0);
     }
-    if m.contains("haiku-5.5") {
+    if m.contains("haiku-5-5") {
         // Haiku 5.5 bills 5× past 100k prompt tokens.
         let base = Rate::anthropic(0.1, 0.5);
         return if prompt_tokens > 100_000 {
@@ -253,7 +254,8 @@ fn normalize_openai_reasoning_body(model: &str, body: &mut Value) {
 /// OpenRouter's dialect and a subnet provider refuses a field it does not know (SayGM answers
 /// 400 "fields the buyer codec cannot preserve"), so what is kept is a list, not what is
 /// dropped. `reasoning.effort` becomes `reasoning_effort`. Prompt-cache marks are dropped:
-/// neither provider's chat API carries them, so a Claude call through here is not cached.
+/// neither provider's chat API carries them. A Claude call does not come through here: it is
+/// sent on the messages API, which caches ([`crate::anthropic_chat`]).
 fn plain_chat_body(body: &mut Value) {
     const TOP: [&str; 17] = [
         "model",
@@ -592,9 +594,15 @@ async fn forward(
         Api::OpenAi | Api::Anthropic => subnet_of(&state.cfg, &model).map(|(s, _)| s.name),
         Api::Decisions => None,
     };
+    // A Claude chat call to a subnet is sent as Anthropic messages and its reply turned back
+    // into chat completions; `Some(true)` when it asks for thinking off.
+    let mut translated: Option<bool> = None;
     let (url, key, key_header): (String, String, &str) = match api {
         _ if subnet_name.is_some() => {
             let (subnet, leaf) = subnet_of(&state.cfg, &model).expect("checked by the guard");
+            let as_messages = matches!(api, Api::OpenAi)
+                && path_tail == "chat/completions"
+                && leaf.starts_with("claude-");
             // The tail is joined to the provider's base and sent with the relay's key, so
             // it is one of the endpoints the relay meters and nothing else on that host.
             if !matches!(
@@ -606,7 +614,11 @@ async fn forward(
             }
             // The provider gets its own bare id, and not who is asking: `user` and `metadata`
             // identify the caller to a third party and are dropped.
-            if let Some(v) = req_json.as_mut() {
+            if let Some(v) = req_json.as_mut().filter(|_| as_messages) {
+                let (messages, thinking_off) = crate::anthropic_chat::request(v, &leaf);
+                translated = Some(thinking_off);
+                body = Bytes::from(messages.to_string());
+            } else if let Some(v) = req_json.as_mut() {
                 v["model"] = json!(leaf);
                 if let Some(o) = v.as_object_mut() {
                     o.remove("user");
@@ -625,6 +637,11 @@ async fn forward(
             }
             let base = subnet.base.trim_end_matches('/');
             match api {
+                _ if translated.is_some() => (
+                    format!("{base}/v1/messages"),
+                    subnet.key.clone(),
+                    "x-api-key",
+                ),
                 Api::OpenAi => (
                     format!("{base}/v1/{path_tail}"),
                     subnet.key.clone(),
@@ -736,6 +753,10 @@ async fn forward(
         if subnet_name.is_some() && matches!(*h, "x-title" | "http-referer") {
             continue;
         }
+        // A translated call is the relay's own messages request, in the version it writes.
+        if translated.is_some() && h.starts_with("anthropic-") {
+            continue;
+        }
         if let Some(v) = headers.get(*h) {
             req = req.header(*h, v);
         }
@@ -745,7 +766,9 @@ async fn forward(
     } else {
         req.header("x-api-key", key)
     };
-    if matches!(api, Api::Anthropic) && headers.get("anthropic-version").is_none() {
+    if translated.is_some()
+        || (matches!(api, Api::Anthropic) && headers.get("anthropic-version").is_none())
+    {
         req = req.header("anthropic-version", "2023-06-01");
     }
     if headers.get("content-type").is_none() {
@@ -756,13 +779,17 @@ async fn forward(
     let upstream = match req.send().await {
         Ok(r) => r,
         Err(e) => {
-            crate::metrics::model_request(&url, None, t0.elapsed());
+            crate::metrics::model_request(subnet_name.unwrap_or(&url), None, t0.elapsed());
             return (StatusCode::BAD_GATEWAY, format!("upstream: {e}")).into_response();
         }
     };
     let headers_ms = t0.elapsed().as_millis() as i64;
     let status = upstream.status();
-    crate::metrics::model_request(&url, Some(status.as_u16()), t0.elapsed());
+    crate::metrics::model_request(
+        subnet_name.unwrap_or(&url),
+        Some(status.as_u16()),
+        t0.elapsed(),
+    );
     let upstream_marks = upstream_marks(upstream.headers());
     let mut resp_headers = HeaderMap::new();
     for (k, v) in upstream.headers() {
@@ -803,12 +830,21 @@ async fn forward(
         Some(p) => format!("{base_api}:{p}"),
         None => base_api.to_owned(),
     };
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
     let prefix_sha = shape.prefix_sha;
     let db = state.db.clone();
     let pid = project_id.clone();
     let meter_state = state.clone();
     let payer = principal.clone();
+    // The meter reads what the provider sent; the caller is sent what `reply` makes of it.
+    let mut reply = translated
+        .and_then(|off| crate::anthropic_chat::Reply::new(is_stream, status.as_u16(), off));
+    let whole = matches!(reply, Some(crate::anthropic_chat::Reply::Whole(_)));
+    let api = if translated.is_some() {
+        Api::Anthropic
+    } else {
+        api
+    };
     tokio::spawn(async move {
         let mut meter = Meter {
             model: model.clone(),
@@ -844,7 +880,13 @@ async fn forward(
                         }
                         carry = rest.to_owned();
                     }
-                    if tx.send(Ok(b)).await.is_err() {
+                    let b = match reply.as_mut().map(|r| r.feed(&b)) {
+                        None => Ok(b),
+                        Some(Ok(out)) if out.is_empty() => continue,
+                        Some(out) => out.map(Bytes::from).map_err(std::io::Error::other),
+                    };
+                    let failed = b.is_err();
+                    if tx.send(b).await.is_err() || failed {
                         interrupted = true;
                         break;
                     }
@@ -854,6 +896,15 @@ async fn forward(
                     let _ = tx.send(Err(std::io::Error::other(e))).await;
                     break;
                 }
+            }
+        }
+        // What a translated reply still owes the caller: the whole completion, or the end of a
+        // stream the provider cut short.
+        if let Some(end) = reply.as_mut().filter(|_| !interrupted).map(|r| r.finish()) {
+            interrupted |= end.is_err();
+            if end.as_ref().map_or(true, |out| !out.is_empty()) {
+                let end = end.map(Bytes::from).map_err(std::io::Error::other);
+                interrupted |= tx.send(end).await.is_err();
             }
         }
         if !carry.is_empty() {
@@ -991,6 +1042,22 @@ async fn forward(
             crate::metrics::model_usage(agent, tokens, charged);
         }
     });
+    // A translated whole reply is one piece, made when the provider's ends: waited for here, so
+    // one that could not be made is an error status and not a 200 whose body breaks.
+    if whole {
+        let message = match rx.recv().await {
+            Some(Ok(completion)) => {
+                let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
+                return (status, resp_headers, completion).into_response();
+            }
+            Some(Err(e)) => e.to_string(),
+            None => "the model provider's reply ended early".to_owned(),
+        };
+        resp_headers.insert("content-type", HeaderValue::from_static("application/json"));
+        let error =
+            json!({ "error": { "message": message, "type": "upstream_error", "code": 502 } });
+        return (StatusCode::BAD_GATEWAY, resp_headers, error.to_string()).into_response();
+    }
     let body = Body::from_stream(tokio_stream_wrap(rx));
     (
         StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -1638,7 +1705,7 @@ pub async fn openai_models(State(state): State<AppState>, _principal: Principal)
 /// The client for every call to a subnet provider. It follows no redirect: reqwest keeps
 /// `x-api-key` across one to another host, and a provider has no need to send the relay's key
 /// anywhere. A 3xx goes back to the caller like any other status.
-fn subnet_http() -> &'static reqwest::Client {
+pub(crate) fn subnet_http() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
@@ -2447,6 +2514,278 @@ mod usage_tests {
         let mut off = json!({"model": "m", "messages": [], "reasoning": {"effort": "none"}});
         plain_chat_body(&mut off);
         assert_eq!(off, json!({"model": "m", "messages": []}));
+    }
+
+    /// A Claude chat call to SayGM goes out as Anthropic messages, cache marks kept, and comes
+    /// back as chat completions; the meter counts the cache buckets the provider reported.
+    #[tokio::test]
+    async fn a_claude_chat_call_to_a_subnet_is_sent_as_messages_and_metered() {
+        use crate::state::{test_support::test_state, AuthMode, Subnet};
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(HeaderMap, Value)>>>;
+        let seen = Seen::default();
+        async fn messages(
+            State(seen): State<Seen>,
+            headers: HeaderMap,
+            axum::Json(body): axum::Json<Value>,
+        ) -> Response {
+            seen.lock().unwrap().push((headers, body.clone()));
+            if body.get("thinking").is_some() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    r#"{"type":"error","error":{"message":"Upstream returned status 400."}}"#,
+                )
+                    .into_response();
+            }
+            if body["stream"] == true {
+                return (
+                    [("content-type", "text/event-stream")],
+                    concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"model\":\"claude-haiku-5-5\",\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":2000,\"cache_read_input_tokens\":0,\"output_tokens\":1}}}\n\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"f\",\"input\":{}}}\n\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":1}\"}}\n\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+                        "data: {\"type\":\"message_stop\"}\n\n",
+                    ),
+                )
+                    .into_response();
+            }
+            axum::Json(json!({
+                "id": "msg_w", "type": "message", "model": "claude-haiku-5-5", "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "hello"}],
+                "usage": {"input_tokens": 10, "cache_read_input_tokens": 2000,
+                          "cache_creation_input_tokens": 0, "output_tokens": 5, "cost": 0.0001},
+            }))
+            .into_response()
+        }
+        let app = axum::Router::new()
+            .route("/v1/messages", axum::routing::post(messages))
+            .with_state(seen.clone());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let mut state = test_state(AuthMode::Paircode);
+        let mut cfg = (*state.cfg).clone();
+        cfg.subnets = vec![Subnet {
+            name: "saygm",
+            base,
+            key: "saygm-key".into(),
+            models: Default::default(),
+        }];
+        state.cfg = std::sync::Arc::new(cfg);
+        let call = |body: String| {
+            let mut h = HeaderMap::new();
+            for (name, value) in [
+                ("x-arbos-project", "p"),
+                ("authorization", "Bearer caller"),
+                ("x-api-key", "caller"),
+                ("anthropic-version", "1999-01-01"),
+                ("anthropic-beta", "something"),
+                ("x-title", "Arbos"),
+            ] {
+                h.insert(name, HeaderValue::from_static(value));
+            }
+            let state = state.clone();
+            async move {
+                let r = openai(
+                    State(state),
+                    Principal::Admin,
+                    Path("chat/completions".into()),
+                    h,
+                    Bytes::from(body),
+                )
+                .await;
+                let status = r.status();
+                let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+                (status, String::from_utf8(body.to_vec()).unwrap())
+            }
+        };
+        let chat = |model: &str, extra: Value| {
+            let mut c = json!({
+                "model": model, "usage": {"include": true}, "user": "u1", "provider": {"only": ["x"]},
+                "messages": [
+                    {"role": "system", "content": [
+                        {"type": "text", "text": "rules", "cache_control": {"type": "ephemeral"}}]},
+                    {"role": "user", "content": "hi"},
+                ],
+                "tools": [{"type": "function", "function": {"name": "f"}, "cache_control": {"type": "ephemeral"}}],
+            });
+            c.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            c.to_string()
+        };
+
+        let (status, streamed) =
+            call(chat("anthropic/claude-haiku-5.5", json!({"stream": true}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let chunks: Vec<Value> = streamed
+            .split("\n\n")
+            .filter_map(|l| serde_json::from_str(l.strip_prefix("data: ")?).ok())
+            .collect();
+        assert!(streamed.ends_with("data: [DONE]\n\n"), "{streamed}");
+        assert_eq!(
+            chunks[1]["choices"][0]["delta"]["tool_calls"][0]["id"],
+            "toolu_1"
+        );
+        assert_eq!(
+            chunks[2]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"],
+            "{\"a\":1}"
+        );
+        assert_eq!(chunks[3]["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(chunks[4]["usage"]["prompt_tokens"], 2010);
+        assert_eq!(
+            chunks[4]["usage"]["prompt_tokens_details"]["cache_write_tokens"],
+            2000
+        );
+
+        let (status, whole) = call(chat("anthropic/claude-haiku-5.5", json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let whole: Value = serde_json::from_str(&whole).unwrap();
+        assert_eq!(whole["object"], "chat.completion");
+        assert_eq!(whole["choices"][0]["message"]["content"], "hello");
+        assert_eq!(
+            whole["usage"]["prompt_tokens_details"]["cached_tokens"],
+            2000
+        );
+
+        // A model that cannot turn thinking off: the caller reads the refusal agents retry on.
+        let (status, refused) = call(chat(
+            "anthropic/claude-opus-5.5",
+            json!({"reasoning": {"enabled": false}}),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(refused.contains("Reasoning is mandatory"), "{refused}");
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        for (headers, body) in &seen {
+            assert_eq!(headers["x-api-key"], "saygm-key");
+            assert_eq!(headers["anthropic-version"], "2023-06-01");
+            for absent in [
+                "authorization",
+                "anthropic-beta",
+                "x-title",
+                "x-arbos-project",
+            ] {
+                assert!(headers.get(absent).is_none(), "{absent}");
+            }
+            assert_eq!(
+                body["system"],
+                json!([{"type": "text", "text": "rules", "cache_control": {"type": "ephemeral"}}])
+            );
+            assert_eq!(
+                body["tools"][0]["cache_control"],
+                json!({"type": "ephemeral"})
+            );
+            let mut keys: Vec<&str> = body
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.retain(|k| !matches!(*k, "stream" | "thinking"));
+            // The workspace build keeps a JSON object's insertion order; a build of this crate
+            // alone sorts it.
+            keys.sort_unstable();
+            assert_eq!(keys, ["max_tokens", "messages", "model", "system", "tools"]);
+        }
+        assert_eq!(seen[0].1["model"], "claude-haiku-5-5");
+        assert_eq!(seen[2].1["model"], "claude-opus-5-5");
+
+        for _ in 0..50 {
+            if state.db.usage_rows_after("p", 0, 10).unwrap().len() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let rows = state.db.usage_rows_after("p", 0, 10).unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        let tokens = |r: &Value| {
+            ["input", "output", "cache_read", "cache_write"].map(|k| r[k].as_i64().unwrap())
+        };
+        // No cost reported: Haiku 5.5's list price, $0.10 in, $0.50 out, $0.125 cache write.
+        assert_eq!(tokens(&rows[0]), [10, 5, 0, 2000]);
+        assert!(
+            (rows[0]["usd"].as_f64().unwrap() - 0.000_253_5).abs() < 1e-12,
+            "{}",
+            rows[0]
+        );
+        assert_eq!(rows[0]["cost_source"], "estimated");
+        assert_eq!(rows[0]["upstream_id"], "msg_s");
+        assert_eq!(tokens(&rows[1]), [10, 5, 2000, 0]);
+        assert_eq!(rows[1]["usd"], 0.0001);
+        assert_eq!(rows[1]["actual_usd"], 0.0001);
+        assert_eq!(rows[1]["cost_source"], "reported");
+        for row in &rows[..2] {
+            assert_eq!(row["model"], "claude-haiku-5-5");
+            assert_eq!(row["api"], "openai");
+            assert_eq!(row["provider"], "saygm");
+            assert_eq!(row["metering_status"], "complete");
+        }
+        assert_eq!(rows[2]["metering_status"], "partial");
+        assert_eq!(rows[2]["usd"], 0.0);
+    }
+
+    /// The list price is found for a version written with a dash, as a subnet writes it.
+    #[test]
+    fn the_list_price_knows_a_dashed_version() {
+        for (dashed, dotted) in [
+            ("claude-haiku-5-5", "anthropic/claude-haiku-5.5"),
+            ("claude-fable-5-1", "anthropic/claude-fable-5.1"),
+            ("claude-opus-5-5", "anthropic/claude-opus-5.5"),
+            ("claude-sonnet-5-5", "anthropic/claude-sonnet-5.5"),
+        ] {
+            assert_eq!(price(dashed, 200_000), price(dotted, 200_000), "{dashed}");
+        }
+        assert_eq!(price("claude-haiku-5-5", 200_000).input, 0.5);
+        assert_eq!(price("claude-fable-5-1", 0).cache_read, 0.25);
+    }
+
+    /// A whole reply that cannot be turned into a chat completion is a 502 the caller can
+    /// read, not a 200 whose body breaks.
+    #[tokio::test]
+    async fn a_whole_reply_that_is_not_a_message_is_a_502() {
+        use crate::state::{test_support::test_state, AuthMode, Subnet};
+        let app = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(|| async {
+                axum::Json(json!({"type": "error", "error": {"message": "x"}}))
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let mut state = test_state(AuthMode::Paircode);
+        let mut cfg = (*state.cfg).clone();
+        cfg.subnets = vec![Subnet {
+            name: "saygm",
+            base,
+            key: "saygm-key".into(),
+            models: Default::default(),
+        }];
+        state.cfg = std::sync::Arc::new(cfg);
+        let mut h = HeaderMap::new();
+        h.insert("x-arbos-project", HeaderValue::from_static("p"));
+        let chat = json!({
+            "model": "anthropic/claude-haiku-5.5",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let r = openai(
+            State(state),
+            Principal::Admin,
+            Path("chat/completions".into()),
+            h,
+            Bytes::from(chat.to_string()),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(r.headers()["content-type"], "application/json");
+        let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let said = body["error"]["message"].as_str().unwrap();
+        assert!(said.contains("not a message"), "{said}");
     }
 
     #[tokio::test]
