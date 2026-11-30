@@ -4,6 +4,7 @@ mod agent_link_read;
 mod agent_link_stream;
 mod agent_link_write;
 mod agent_messages;
+mod anthropic_chat;
 mod api;
 mod api_error_layer;
 #[cfg(test)]
