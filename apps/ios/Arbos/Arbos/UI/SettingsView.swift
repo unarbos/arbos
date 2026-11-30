@@ -569,9 +569,14 @@ struct SettingsPage<Content: View>: View {
             Rectangle().fill(.ultraThinMaterial)
             theme.bg.opacity(0.78)
         }
-        .frame(height: 110)
-        .mask(LinearGradient(colors: [.black, .black, .clear], startPoint: .top, endPoint: .bottom))
+        // Solid behind the status bar and the title row, fading out over the 82 pt the content
+        // leaves clear. The safe area is ignored inside the frame: outside it, the strip stayed
+        // 110 pt from the screen's top and had faded out by the title on a phone with a Dynamic
+        // Island, so the title sat bare on whatever scrolled under it (the white QR card).
+        .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.78),
+                                     .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
         .ignoresSafeArea(edges: .top)
+        .frame(height: 82)
         .allowsHitTesting(false)
     }
 }

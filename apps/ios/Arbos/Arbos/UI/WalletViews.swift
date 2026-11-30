@@ -132,8 +132,14 @@ struct DepositPage: View {
     @State private var copied = false
     @State private var copiedAt: Date?
     @State private var linking = false
+    @State private var confirmUnlink = false
     @State private var error: UserError?
     @State private var errorDetailsOpen = false
+
+    static let unlinkConfirm = ConfirmSpec(
+        title: "Unlink this wallet?",
+        message: "Deposits sent from it will no longer be credited to you, and people you chat with will no longer see its address.",
+        action: "Unlink")
 
     var body: some View {
         SettingsPage(title: "Add credits") {
@@ -163,6 +169,7 @@ struct DepositPage: View {
             }
         }
         .scrollDismissesKeyboard(.interactively)
+        .confirm(Self.unlinkConfirm, isPresented: $confirmUnlink, perform: unlink)
         .task(id: info?.address) { qr = info.flatMap { Self.qr($0.address) } }
         // The poll: restarted when the address is copied or a deposit starts or stops waiting,
         // and cancelled by SwiftUI the moment the page leaves the screen.
@@ -179,8 +186,10 @@ struct DepositPage: View {
     @ViewBuilder private func wallet(_ info: DepositInfo) -> some View {
         let exchange = "A deposit sent from an exchange can't be credited automatically."
         if let linked = info.linked {
-            SettingsGroup(footer: "Send from this wallet and the deposit is credited to you. \(exchange)") {
+            SettingsGroup(footer: "Send from this wallet and the deposit is credited to you. \(exchange) People you have a direct chat with can see this address.") {
                 SettingsValueRow("Linked wallet", value: WalletPage.short(linked))
+                SettingsActionRow(title: linking ? "Unlinking…" : "Unlink wallet", destructive: true, disabled: linking) { confirmUnlink = true }
+                    .accessibilityIdentifier("deposit-unlink")
             }
         } else {
             SettingsGroup(footer: "A deposit is credited to whoever linked the wallet it was sent from, so link yours before you send. \(exchange) People you have a direct chat with can see a linked address.") {
@@ -294,6 +303,21 @@ struct DepositPage: View {
                 await load()
             } catch {
                 self.error = UserError.classify("link your wallet", error)
+            }
+            linking = false
+        }
+    }
+
+    /// The Wallet page's unlink (`DELETE /me/wallet`), from here.
+    private func unlink() {
+        linking = true
+        Task {
+            do {
+                try await model.relay.unlinkWallet()
+                UserDefaults.standard.set(false, forKey: "walletPayable")
+                await load()
+            } catch {
+                self.error = UserError.classify("unlink your wallet", error)
             }
             linking = false
         }

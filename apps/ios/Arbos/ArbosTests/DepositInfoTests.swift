@@ -56,4 +56,11 @@ final class DepositInfoTests: XCTestCase {
         XCTAssertTrue(try info().shouldPoll(copiedAt: now.addingTimeInterval(-179), now: now))
         XCTAssertFalse(try info().shouldPoll(copiedAt: now.addingTimeInterval(-180), now: now))
     }
+
+    func testUnlinkingAsksFirstAndSaysWhatStops() {
+        let spec = DepositPage.unlinkConfirm
+        XCTAssertEqual(spec.buttons, ["Unlink", "Cancel"])
+        XCTAssertTrue(spec.destructive)
+        XCTAssertTrue(spec.message?.contains("no longer be credited") == true)
+    }
 }
