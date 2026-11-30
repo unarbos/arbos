@@ -2686,6 +2686,9 @@ mod usage_tests {
                 .map(String::as_str)
                 .collect();
             keys.retain(|k| !matches!(*k, "stream" | "thinking"));
+            // The workspace build keeps a JSON object's insertion order; a build of this crate
+            // alone sorts it.
+            keys.sort_unstable();
             assert_eq!(keys, ["max_tokens", "messages", "model", "system", "tools"]);
         }
         assert_eq!(seen[0].1["model"], "claude-haiku-5-5");
