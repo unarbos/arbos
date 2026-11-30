@@ -156,13 +156,24 @@ fn is_openai_model(model: &str) -> bool {
 }
 
 /// The subnet provider a model id names, and the id that provider knows it by: `engy/glm-5.3`
-/// is Engy's `glm-5.3`. Only a provider the relay holds a key for; any other id, an
-/// OpenRouter `vendor/model` included, is `None` and takes the routes below.
+/// is Engy's `glm-5.3`. Only a provider the relay holds a key for; any other id is `None` and
+/// takes the routes below.
+///
+/// With a SayGM key, the Claude and GPT ids the agents already carry go to SayGM too, so no
+/// project's saved model changes: `anthropic/claude-opus-5.5` is SayGM's `claude-opus-5-5`
+/// (SayGM writes Claude versions with a dash) and `openai/gpt-6-astra` is its `gpt-6-astra`.
+/// Unset the key and they take OpenRouter again.
 fn subnet_of<'a>(
     cfg: &'a crate::state::Config,
     model: &'a str,
-) -> Option<(&'a crate::state::Subnet, &'a str)> {
+) -> Option<(&'a crate::state::Subnet, std::borrow::Cow<'a, str>)> {
     let (name, leaf) = model.split_once('/')?;
+    use std::borrow::Cow;
+    let (name, leaf) = match name {
+        "anthropic" => ("saygm", Cow::Owned(leaf.replace('.', "-"))),
+        "openai" => ("saygm", Cow::Borrowed(leaf)),
+        _ => (name, Cow::Borrowed(leaf)),
+    };
     let subnet = cfg.subnets.iter().find(|s| s.name == name)?;
     (!leaf.is_empty()).then_some((subnet, leaf))
 }
@@ -235,6 +246,71 @@ fn normalize_openai_reasoning_body(model: &str, body: &mut Value) {
                 }
             }
         }
+    }
+}
+
+/// Reduce a chat/completions body to the fields plain OpenAI chat has. The agents write
+/// OpenRouter's dialect and a subnet provider refuses a field it does not know (SayGM answers
+/// 400 "fields the buyer codec cannot preserve"), so what is kept is a list, not what is
+/// dropped. `reasoning.effort` becomes `reasoning_effort`. Prompt-cache marks are dropped:
+/// neither provider's chat API carries them, so a Claude call through here is not cached.
+fn plain_chat_body(body: &mut Value) {
+    const TOP: [&str; 17] = [
+        "model",
+        "messages",
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "stream",
+        "stream_options",
+        "max_tokens",
+        "max_completion_tokens",
+        "temperature",
+        "top_p",
+        "stop",
+        "seed",
+        "response_format",
+        "reasoning_effort",
+        "frequency_penalty",
+        "presence_penalty",
+    ];
+    const MESSAGE: [&str; 5] = ["role", "content", "name", "tool_calls", "tool_call_id"];
+    let Some(o) = body.as_object_mut() else {
+        return;
+    };
+    let effort = o.get("reasoning").and_then(|r| r.get("effort")).cloned();
+    if let Some(e) = effort.filter(|e| matches!(e.as_str(), Some("low" | "medium" | "high"))) {
+        o.entry("reasoning_effort").or_insert(e);
+    }
+    o.retain(|k, _| TOP.contains(&k.as_str()));
+    let unmark = |v: &mut Value| {
+        v.as_object_mut().map(|p| p.remove("cache_control"));
+    };
+    for m in o
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(m) = m.as_object_mut() {
+            m.retain(|k, _| MESSAGE.contains(&k.as_str()));
+            for part in m
+                .get_mut("content")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                unmark(part);
+            }
+        }
+    }
+    for t in o
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        unmark(t);
     }
 }
 
@@ -537,9 +613,12 @@ async fn forward(
                     o.remove("metadata");
                 }
                 if matches!(api, Api::OpenAi) {
-                    normalize_openai_reasoning_body(leaf, v);
-                    if is_stream && path_tail.ends_with("chat/completions") {
-                        v["stream_options"] = json!({ "include_usage": true });
+                    normalize_openai_reasoning_body(&leaf, v);
+                    if path_tail == "chat/completions" {
+                        plain_chat_body(v);
+                        if is_stream {
+                            v["stream_options"] = json!({ "include_usage": true });
+                        }
                     }
                 }
                 body = Bytes::from(v.to_string());
@@ -2193,8 +2272,8 @@ mod usage_tests {
             assert_eq!(s.base_ok(), ok, "{base}");
         }
         assert_eq!(
-            subnet_of(&cfg, "engy/glm-5.3").map(|(s, m)| (s.name, m)),
-            Some(("engy", "glm-5.3"))
+            subnet_of(&cfg, "engy/glm-5.3").map(|(s, m)| (s.name, m.into_owned())),
+            Some(("engy", "glm-5.3".to_owned()))
         );
         for other in [
             "glm-5.3",
@@ -2205,6 +2284,21 @@ mod usage_tests {
         ] {
             assert!(subnet_of(&cfg, other).is_none(), "{other}");
         }
+        // With a SayGM key the ids the agents already carry go there, under SayGM's spelling.
+        let mut with_saygm = cfg.clone();
+        with_saygm.subnets[0].name = "saygm";
+        for (id, leaf) in [
+            ("anthropic/claude-opus-5.5", "claude-opus-5-5"),
+            ("openai/gpt-6-astra", "gpt-6-astra"),
+            ("saygm/glm-5.2", "glm-5.2"),
+        ] {
+            assert_eq!(
+                subnet_of(&with_saygm, id).map(|(s, m)| (s.name, m.into_owned())),
+                Some(("saygm", leaf.to_owned())),
+                "{id}"
+            );
+        }
+        assert!(subnet_of(&with_saygm, "google/gemini-3").is_none());
         state.cfg = std::sync::Arc::new(cfg);
         let project = || {
             let mut h = HeaderMap::new();
@@ -2324,6 +2418,37 @@ mod usage_tests {
     /// A subnet's reported cost is charged only as far as it is believable: zero for tokens
     /// served is charged the list price, and one far above the list price of the same tokens
     /// is charged 20× that price (at least a cent), on a streamed reply as on a whole one.
+    #[test]
+    fn a_subnet_chat_body_keeps_only_plain_chat_fields() {
+        let mut body = json!({
+            "model": "claude-opus-5-5", "stream": true, "max_tokens": 9,
+            "reasoning": {"effort": "high"}, "usage": {"include": true}, "provider": {"only": ["x"]},
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}]},
+                {"role": "assistant", "content": "a", "reasoning_details": [1], "tool_calls": []},
+                {"role": "user", "content": "u"}
+            ],
+            "tools": [{"type": "function", "function": {"name": "f"}, "cache_control": {"type": "ephemeral"}}]
+        });
+        plain_chat_body(&mut body);
+        assert_eq!(
+            body,
+            json!({
+                "model": "claude-opus-5-5", "stream": true, "max_tokens": 9, "reasoning_effort": "high",
+                "messages": [
+                    {"role": "system", "content": [{"type": "text", "text": "s"}]},
+                    {"role": "assistant", "content": "a", "tool_calls": []},
+                    {"role": "user", "content": "u"}
+                ],
+                "tools": [{"type": "function", "function": {"name": "f"}}]
+            })
+        );
+        // An effort the plain API has no word for is left out, not passed on.
+        let mut off = json!({"model": "m", "messages": [], "reasoning": {"effort": "none"}});
+        plain_chat_body(&mut off);
+        assert_eq!(off, json!({"model": "m", "messages": []}));
+    }
+
     #[tokio::test]
     async fn a_subnet_cost_of_zero_is_charged_the_list_price_and_one_out_of_bounds_is_capped() {
         use crate::state::{test_support::test_state, AuthMode, Subnet};
