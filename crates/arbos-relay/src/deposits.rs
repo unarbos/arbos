@@ -225,6 +225,20 @@ async fn tao_usd(http: &reqwest::Client) -> anyhow::Result<f64> {
     }
 }
 
+/// TAO's price for the deposit screen, at most a minute old, so a screen that polls does not
+/// spend the price feed's rate limit. A quote only: a deposit is credited at the price read
+/// when it is credited. `None` while the feed is down.
+async fn tao_quote(http: &reqwest::Client) -> Option<f64> {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, f64)>> = std::sync::Mutex::new(None);
+    let last = *LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, price)) = last.filter(|(at, _)| at.elapsed() < Duration::from_secs(60)) {
+        return Some(price);
+    }
+    let price = tao_usd(http).await.ok()?;
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), price));
+    Some(price)
+}
+
 fn rao(tao: f64) -> i64 {
     (tao * 1e9) as i64
 }
@@ -270,6 +284,7 @@ pub async fn spawn_watcher(state: AppState) {
         return;
     };
     if !crate::credits::metered(&state) {
+        tracing::warn!("ARBOS_DEPOSIT_ADDRESS is set but this relay keeps no credit balances (ARBOS_AUTH_MODE is not github): deposits are not watched");
         return;
     }
     tokio::spawn(async move {
@@ -297,7 +312,7 @@ pub async fn spawn_watcher(state: AppState) {
     });
 }
 
-/// `GET /me/credits/deposit` → `{address, linked, deposits}`: where to send TAO, the
+/// `GET /me/credits/deposit` → `{address, linked, deposits, tao_usd}`: where to send TAO, the
 /// address this user is credited from, and their deposits. 404 when the relay takes none.
 pub async fn info(State(state): State<AppState>, principal: Principal) -> Response {
     let Principal::Device { user_id, .. } = &principal else {
@@ -319,10 +334,11 @@ pub async fn info(State(state): State<AppState>, principal: Principal) -> Respon
         Ok((linked, deposits))
     });
     match found {
-        Ok((linked, deposits)) => {
-            Json(json!({ "address": address, "linked": linked, "deposits": deposits }))
-                .into_response()
-        }
+        Ok((linked, deposits)) => Json(json!({
+            "address": address, "linked": linked, "deposits": deposits,
+            "tao_usd": tao_quote(&state.http).await,
+        }))
+        .into_response(),
         Err(error) => {
             tracing::error!(%error, "deposit info");
             api_error(
