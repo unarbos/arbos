@@ -412,7 +412,8 @@ pub struct Stream {
     model: String,
     usage: Usage,
     stop_reason: Option<String>,
-    /// Anthropic content-block index to (tool-call index, input given whole at block start).
+    /// Anthropic content-block index to (tool-call index, the input to send when the block
+    /// closes: what its start gave, until a piece of it is streamed).
     tools: HashMap<u64, (usize, Option<String>)>,
     done: bool,
 }
@@ -482,10 +483,12 @@ impl Stream {
                         // Tool calls are numbered in the order they open, whatever blocks of
                         // text or thinking sit between them.
                         let n = self.tools.len();
+                        // A tool that takes no input is streamed no piece of it, or an
+                        // empty one; the caller parses `arguments`, so it gets `{}`.
                         let whole = field("input")
-                            .filter(|i| i.as_object().is_some_and(|o| !o.is_empty()))
-                            .map(Value::to_string);
-                        self.tools.insert(i, (n, whole));
+                            .filter(|i| i.is_object())
+                            .map_or_else(|| "{}".to_owned(), Value::to_string);
+                        self.tools.insert(i, (n, Some(whole)));
                         let call = json!({
                             "index": n,
                             "id": text_of(field("id")).unwrap_or(""),
@@ -513,9 +516,9 @@ impl Stream {
                         let Some((n, whole)) = index.and_then(|i| self.tools.get_mut(&i)) else {
                             return;
                         };
-                        *whole = None;
-                        let n = *n;
                         if !json.is_empty() {
+                            *whole = None;
+                            let n = *n;
                             self.tool_delta(out, n, json);
                         }
                     }
@@ -523,7 +526,7 @@ impl Stream {
                 }
             }
             Some("content_block_stop") => {
-                // Input that came whole with the block's start and was never streamed.
+                // Input that was never streamed: what the block's start gave.
                 let whole = index
                     .and_then(|i| self.tools.get_mut(&i))
                     .and_then(|(n, whole)| Some((*n, whole.take()?)));
@@ -594,7 +597,8 @@ impl Stream {
     }
 
     fn finish(&mut self) -> Vec<u8> {
-        let mut out = Vec::new();
+        // A last line the provider did not end is still an event.
+        let mut out = self.feed(b"\n");
         if !self.done {
             self.fail(
                 &mut out,
@@ -1075,5 +1079,53 @@ mod tests {
             s.feed(format!("data: {{\"type\":\"content_block_start\",\"index\":{i},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"f\"}}}}\n").as_bytes());
         }
         assert_eq!(s.tools.len(), MAX_TOOLS);
+    }
+
+    #[test]
+    fn a_tool_call_with_no_input_has_an_empty_object_for_arguments() {
+        // Anthropic streams nothing, or one empty piece, for a tool that takes no input; the
+        // caller parses `arguments` as JSON, and "" is not JSON.
+        for delta in [
+            "",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}\n\n",
+        ] {
+            let mut s = Stream::default();
+            let out = s.feed(
+                format!(
+                    "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"now\",\"input\":{{}}}}}}\n\n{delta}data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                )
+                .as_bytes(),
+            );
+            let (chunks, done) = sent(&out);
+            assert!(done);
+            let arguments: String = chunks
+                .iter()
+                .filter_map(|c| {
+                    c.pointer("/choices/0/delta/tool_calls/0/function/arguments")?
+                        .as_str()
+                })
+                .collect();
+            assert_eq!(arguments, "{}");
+        }
+    }
+
+    #[test]
+    fn a_stream_with_crlf_lines_or_no_last_newline_still_ends_well() {
+        let crlf = SSE.replace('\n', "\r\n");
+        let unended = SSE
+            .split_once("data: {\"type\":\"message_stop\"}")
+            .unwrap()
+            .0
+            .to_owned()
+            + "data: {\"type\":\"message_stop\"}";
+        for sse in [crlf, unended] {
+            let mut s = Stream::default();
+            let mut out = Vec::new();
+            for piece in sse.as_bytes().chunks(5) {
+                out.extend(s.feed(piece));
+            }
+            out.extend(s.finish());
+            check_stream(&out);
+        }
     }
 }

@@ -826,7 +826,7 @@ async fn forward(
         Some(p) => format!("{base_api}:{p}"),
         None => base_api.to_owned(),
     };
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
     let prefix_sha = shape.prefix_sha;
     let db = state.db.clone();
     let pid = project_id.clone();
@@ -835,6 +835,7 @@ async fn forward(
     // The meter reads what the provider sent; the caller is sent what `reply` makes of it.
     let mut reply = translated
         .and_then(|off| crate::anthropic_chat::Reply::new(is_stream, status.as_u16(), off));
+    let whole = matches!(reply, Some(crate::anthropic_chat::Reply::Whole(_)));
     let api = if translated.is_some() {
         Api::Anthropic
     } else {
@@ -1037,6 +1038,22 @@ async fn forward(
             crate::metrics::model_usage(agent, tokens, charged);
         }
     });
+    // A translated whole reply is one piece, made when the provider's ends: waited for here, so
+    // one that could not be made is an error status and not a 200 whose body breaks.
+    if whole {
+        let message = match rx.recv().await {
+            Some(Ok(completion)) => {
+                let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
+                return (status, resp_headers, completion).into_response();
+            }
+            Some(Err(e)) => e.to_string(),
+            None => "the model provider's reply ended early".to_owned(),
+        };
+        resp_headers.insert("content-type", HeaderValue::from_static("application/json"));
+        let error =
+            json!({ "error": { "message": message, "type": "upstream_error", "code": 502 } });
+        return (StatusCode::BAD_GATEWAY, resp_headers, error.to_string()).into_response();
+    }
     let body = Body::from_stream(tokio_stream_wrap(rx));
     (
         StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -2717,6 +2734,51 @@ mod usage_tests {
         }
         assert_eq!(price("claude-haiku-5-5", 200_000).input, 0.5);
         assert_eq!(price("claude-fable-5-1", 0).cache_read, 0.25);
+    }
+
+    /// A whole reply that cannot be turned into a chat completion is a 502 the caller can
+    /// read, not a 200 whose body breaks.
+    #[tokio::test]
+    async fn a_whole_reply_that_is_not_a_message_is_a_502() {
+        use crate::state::{test_support::test_state, AuthMode, Subnet};
+        let app = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(|| async {
+                axum::Json(json!({"type": "error", "error": {"message": "x"}}))
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let mut state = test_state(AuthMode::Paircode);
+        let mut cfg = (*state.cfg).clone();
+        cfg.subnets = vec![Subnet {
+            name: "saygm",
+            base,
+            key: "saygm-key".into(),
+            models: Default::default(),
+        }];
+        state.cfg = std::sync::Arc::new(cfg);
+        let mut h = HeaderMap::new();
+        h.insert("x-arbos-project", HeaderValue::from_static("p"));
+        let chat = json!({
+            "model": "anthropic/claude-haiku-5.5",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let r = openai(
+            State(state),
+            Principal::Admin,
+            Path("chat/completions".into()),
+            h,
+            Bytes::from(chat.to_string()),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(r.headers()["content-type"], "application/json");
+        let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let said = body["error"]["message"].as_str().unwrap();
+        assert!(said.contains("not a message"), "{said}");
     }
 
     #[tokio::test]
