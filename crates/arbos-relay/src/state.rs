@@ -111,6 +111,9 @@ pub struct Config {
     pub openai_audio_base: String,
     /// `ARBOS_VAULT_MOCK=1`: two demo vault items and a local echo target (F8).
     pub vault_mock: bool,
+    /// `ARBOS_LOCAL_APPROVAL=enforce`: a local op runs only against an approval the relay holds.
+    /// Otherwise (observe) one without is logged and still runs, until apps and boxes send them.
+    pub local_approval_enforce: bool,
     /// How devices sign in: GitHub OAuth (self-serve) or one-time pairing codes (self-hosters).
     pub auth_mode: AuthMode,
     pub github_client_id: Option<String>,
@@ -120,6 +123,16 @@ pub struct Config {
     /// whole: scheme, host and port. A path on an entry is ignored, and no entry is ever
     /// matched against the start of a redirect (`signin::redirect_allowed`).
     pub auth_redirects: Vec<String>,
+    /// The cold wallet that takes TAO for credits (`ARBOS_DEPOSIT_ADDRESS`); unset, the relay
+    /// takes no deposits (`deposits.rs`).
+    pub deposit_address: Option<String>,
+    /// A deposit above this many TAO is held for a person, never credited by the watcher
+    /// (`ARBOS_DEPOSIT_MAX_TAO`).
+    pub deposit_max_tao: f64,
+    /// The most TAO the watcher credits in any 24 hours (`ARBOS_DEPOSIT_DAILY_MAX_TAO`).
+    pub deposit_daily_max_tao: f64,
+    /// The Bittensor node the deposit watcher reads (`ARBOS_CHAIN_RPC`).
+    pub chain_rpc: String,
     /// Credits a new GitHub account starts with (`ARBOS_DEFAULT_GRANT_USD`).
     pub default_grant_usd: f64,
     /// Soft per-user daily debit cap for new accounts (`ARBOS_DEFAULT_DAILY_CAP_USD`).
@@ -216,6 +229,15 @@ pub struct RoomDocCache {
     pub message_ids: Vec<arbos_core::doc::MessageIdentity>,
 }
 
+/// When a room's checkpoint was last stored, and when each caller last asked for one. The
+/// callers are the boxes that may reach the room, and entries older than the interval go at
+/// the next request.
+#[derive(Default)]
+pub(crate) struct CheckpointTried {
+    pub stored: Option<std::time::Instant>,
+    pub callers: HashMap<String, std::time::Instant>,
+}
+
 pub struct Room {
     pub tx: broadcast::Sender<RoomBroadcast>,
     /// What each replica last told this relay about the room (room_health, #1470).
@@ -230,6 +252,8 @@ pub struct Room {
     pub(crate) doc_build: tokio::sync::Mutex<()>,
     /// One speculative push owns the message preimage through durable admission.
     pub(crate) push_admission: tokio::sync::Mutex<()>,
+    /// When a checkpoint was last asked for (`rooms::post_checkpoint` spaces the attempts).
+    pub(crate) checkpoint_tried: std::sync::Mutex<CheckpointTried>,
     /// Box users (owners) with a live socket on this room: a row from a person reaches their
     /// agent live only through such a socket; without one the box is told to open the room
     /// (`boxes::after_person_row`, #2120).
@@ -619,6 +643,7 @@ impl AppState {
                     doc_cache: std::sync::Mutex::new(None),
                     doc_build: tokio::sync::Mutex::new(()),
                     push_admission: tokio::sync::Mutex::new(()),
+                    checkpoint_tried: Default::default(),
                     boxes: std::sync::Mutex::new(HashMap::new()),
                 })
             })
@@ -844,10 +869,15 @@ pub(crate) mod test_support {
             voice_mock: true,
             openai_audio_base: String::new(),
             vault_mock: false,
+            local_approval_enforce: false,
             auth_mode,
             github_client_id: Some("id".into()),
             github_client_secret: Some("secret".into()),
             auth_redirects: Vec::new(),
+            deposit_address: None,
+            deposit_max_tao: 25.0,
+            deposit_daily_max_tao: 100.0,
+            chain_rpc: String::new(),
             default_grant_usd: 100.0,
             default_account_limit: crate::credits::SpendLimit::Unlimited,
             global_daily_cap_usd: 500.0,
