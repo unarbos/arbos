@@ -146,8 +146,8 @@ struct QuestionCard: View {
 
     private var registrationAlertMessage: String {
         switch registration {
-        case .quoted(_, _, let fee, let limit):
-            return "It costs \(walletFormatTao(rao: String(fee))) right now and the price moves. At most \(walletFormatTao(rao: String(limit))) leaves your wallet. It is not refunded."
+        case .quoted(_, let reg, let fee, let limit):
+            return "For the miner \(reg.hotkey.prefix(6))…\(reg.hotkey.suffix(4)). It costs \(walletFormatTao(rao: String(fee))) right now and the price moves. At most \(walletFormatTao(rao: String(limit))) leaves your wallet. It is not refunded."
         case .failed(let words):
             return "\(words) Nothing was spent."
         default:

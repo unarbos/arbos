@@ -6883,6 +6883,9 @@ final class AppModel: ObservableObject {
             quoteRegistration(chatId: chatId, approvalId: approvalId, registration)
             return
         }
+        // Once the payment is on its way the card cannot be declined: the money may already
+        // have moved, and the agent must not hear "not now" for a registration that lands.
+        if registration != nil, registrations[approvalId] == .paying { return }
         markQuestionAnswered(chatId: chatId, questionId: questionId, answer: [choice])
         let approve = choice != "deny" && choice != "reject"
         if let rid = secretRequestId {
