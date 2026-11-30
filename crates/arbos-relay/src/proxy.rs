@@ -756,13 +756,17 @@ async fn forward(
     let upstream = match req.send().await {
         Ok(r) => r,
         Err(e) => {
-            crate::metrics::model_request(&url, None, t0.elapsed());
+            crate::metrics::model_request(subnet_name.unwrap_or(&url), None, t0.elapsed());
             return (StatusCode::BAD_GATEWAY, format!("upstream: {e}")).into_response();
         }
     };
     let headers_ms = t0.elapsed().as_millis() as i64;
     let status = upstream.status();
-    crate::metrics::model_request(&url, Some(status.as_u16()), t0.elapsed());
+    crate::metrics::model_request(
+        subnet_name.unwrap_or(&url),
+        Some(status.as_u16()),
+        t0.elapsed(),
+    );
     let upstream_marks = upstream_marks(upstream.headers());
     let mut resp_headers = HeaderMap::new();
     for (k, v) in upstream.headers() {
@@ -1638,7 +1642,7 @@ pub async fn openai_models(State(state): State<AppState>, _principal: Principal)
 /// The client for every call to a subnet provider. It follows no redirect: reqwest keeps
 /// `x-api-key` across one to another host, and a provider has no need to send the relay's key
 /// anywhere. A 3xx goes back to the caller like any other status.
-fn subnet_http() -> &'static reqwest::Client {
+pub(crate) fn subnet_http() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()

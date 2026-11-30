@@ -102,6 +102,10 @@ Grafana reloads the files within a minute; the Subnet view is reloaded by `grafa
 | `KillSwitchOn` | the kill switch is on | critical |
 | `ModelErrorsHigh` | over 10 % of model calls not answering 2xx (4xx included: there is no baseline for those yet) | warning |
 | `ModelProviderFailing` | over 10 % of model calls failing at the provider: 5xx or no answer | critical |
+| `ModelProviderOutOfCredit` | a provider answered 402 (payment required) to a model call in the last 5 min, for 2 min; per provider, at any traffic | critical |
+| `ModelProviderRefusing` | over half of the model calls to one provider (five or more in 5 min) not answering 2xx, for 5 min: a revoked key, an account rate limit, the provider down | critical |
+| `ProviderBalanceLow` / `ProviderBalanceNearlyEmpty` | a prepaid provider's balance (SayGM) under the relay's `ARBOS_PROVIDER_LOW_BALANCE_USD` (50) / under a fifth of it. Engy's balance is not readable with the relay's key and has no alert; its 402s have | warning / critical |
+| `ProviderBalanceStale` | the relay has not read a provider's balance for 10 min, or could not from its start for 2 | warning |
 | `ModelSlow` | p95 over 30 s to first byte | warning |
 | `BoxOOMKilled` | the kernel OOM-killed anything on the host | critical |
 | `RelayRestarted` | the relay restarted in the last 15 min | warning |

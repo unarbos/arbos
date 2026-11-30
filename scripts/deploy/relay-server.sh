@@ -250,7 +250,8 @@ UPGRADE_KEYS=(ARBOS_UPGRADE_MAX_WORK_MIB ARBOS_UPGRADE_PART_MIB ARBOS_UPGRADE_AT
 CREDIT_KEYS=(ARBOS_DEFAULT_GRANT_USD ARBOS_DEFAULT_DAILY_CAP_USD ARBOS_GLOBAL_DAILY_CAP_USD)
 # Bittensor subnet inference providers (crates/arbos-relay/src/proxy.rs, `subnet_of`): a key turns on
 # the models named `saygm/...` or `engy/...`. Kept from the env file; unset = that provider is off.
-SUBNET_KEYS=(SAYGM_API_KEY ENGY_API_KEY ARBOS_SAYGM_BASE ARBOS_ENGY_BASE)
+# ARBOS_PROVIDER_LOW_BALANCE_USD is the prepaid balance under which the relay and the alerts warn ($50).
+SUBNET_KEYS=(SAYGM_API_KEY ENGY_API_KEY ARBOS_SAYGM_BASE ARBOS_ENGY_BASE ARBOS_PROVIDER_LOW_BALANCE_USD)
 # Prometheus (docs/metrics.md): the loopback address the relay serves GET /metrics on, e.g.
 # 127.0.0.1:9108. An operator switch kept from the env file; unset = no endpoint. Dropping it on a
 # deploy would blank every dashboard without an error anywhere.

@@ -396,6 +396,95 @@ tests:
           - exp_labels: { severity: critical }
             exp_annotations: { summary: "25% of model calls fail at the provider (5xx or no answer)." }
 
+  # 2026-11-28 again: two calls a minute, every one a 402. Under the floor of the two alerts above,
+  # and a page here. engy is asked three times in five minutes and fails twice: too few to judge.
+  - name: a provider out of credit pages at any traffic
+    interval: 1m
+    input_series:
+      - series: 'arbos_relay_model_requests_total{provider="openrouter", class="2xx", status="other"}'
+        values: 0+2x10 20x20
+      - series: 'arbos_relay_model_requests_total{provider="openrouter", class="4xx", status="402"}'
+        values: 0x10 0+2x20
+      - series: 'arbos_relay_model_requests_total{provider="anthropic", class="2xx", status="other"}'
+        values: 0+2x30
+      - series: 'arbos_relay_model_requests_total{provider="engy", class="2xx", status="other"}'
+        values: 0x10 0x5 1x15
+      - series: 'arbos_relay_model_requests_total{provider="engy", class="5xx", status="other"}'
+        values: 0x10 0x5 2x15
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ModelProviderOutOfCredit
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: ModelProviderOutOfCredit
+        exp_alerts:
+          - exp_labels: { severity: critical, provider: openrouter }
+            exp_annotations: { summary: "openrouter answers 402 (payment required) to model calls: its account is out of credit and calls to it fail until it is topped up." }
+      - eval_time: 15m
+        alertname: ModelProviderRefusing
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: ModelProviderRefusing
+        exp_alerts:
+          - exp_labels: { severity: critical, provider: openrouter }
+            exp_annotations: { summary: "100% of model calls to openrouter fail (Fleet dashboard → Model calls per minute shows the status class)." }
+      - eval_time: 22m
+        alertname: ModelErrorsHigh
+        exp_alerts: []
+
+  # The low mark is 50. $60 is quiet, $40 warns, $9 (under a fifth) pages as well. engy's balance
+  # was never read (its time is 0); saygm's stops being read at minute 20.
+  - name: a low provider balance warns, a nearly empty one pages, an unread one warns
+    interval: 1m
+    input_series:
+      - series: 'arbos_relay_provider_balance_usd{provider="saygm"}'
+        values: 60x5 40x5 9x30
+      - series: 'arbos_relay_provider_balance_low_usd{provider="saygm"}'
+        values: 50x40
+      - series: 'arbos_relay_provider_balance_timestamp_seconds{provider="saygm"}'
+        values: 0+60x20 1200x20
+      - series: 'arbos_relay_provider_balance_low_usd{provider="engy"}'
+        values: 50x40
+      - series: 'arbos_relay_provider_balance_timestamp_seconds{provider="engy"}'
+        values: 0x40
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ProviderBalanceLow
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: ProviderBalanceLow
+        exp_alerts:
+          - exp_labels: { severity: warning, provider: saygm }
+            exp_annotations: { summary: "The saygm balance is $40.00: top it up before model calls to it start failing." }
+      - eval_time: 8m
+        alertname: ProviderBalanceNearlyEmpty
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: ProviderBalanceNearlyEmpty
+        exp_alerts:
+          - exp_labels: { severity: critical, provider: saygm }
+            exp_annotations: { summary: "The saygm balance is $9.00, under a fifth of the low mark: top it up now or model calls to it fail." }
+      - eval_time: 7m
+        alertname: ProviderBalanceStale
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: ProviderBalanceStale
+        exp_alerts:
+          - exp_labels: { severity: warning, provider: engy }
+            exp_annotations: { summary: "The relay has not read the engy balance for 10 minutes (its key or its balance endpoint): the balance alerts are blind." }
+      - eval_time: 29m
+        alertname: ProviderBalanceStale
+        exp_alerts:
+          - exp_labels: { severity: warning, provider: engy }
+            exp_annotations: { summary: "The relay has not read the engy balance for 10 minutes (its key or its balance endpoint): the balance alerts are blind." }
+      - eval_time: 31m
+        alertname: ProviderBalanceStale
+        exp_alerts:
+          - exp_labels: { severity: warning, provider: engy }
+            exp_annotations: { summary: "The relay has not read the engy balance for 10 minutes (its key or its balance endpoint): the balance alerts are blind." }
+          - exp_labels: { severity: warning, provider: saygm }
+            exp_annotations: { summary: "The relay has not read the saygm balance for 10 minutes (its key or its balance endpoint): the balance alerts are blind." }
+
   - name: a write-ahead log that stays large warns; a relay without the series is quiet
     interval: 1m
     input_series:
