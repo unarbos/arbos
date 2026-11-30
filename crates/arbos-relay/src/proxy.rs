@@ -790,6 +790,17 @@ async fn forward(
         Some(status.as_u16()),
         t0.elapsed(),
     );
+    // An upstream 402 is the relay's provider account running out of credit, not the Arbos
+    // user's. Reserve 402 for `credits::refused_response`, whose codes arm the user's budget
+    // block in agentd; this is a transient provider failure instead. Keep the 402 in the
+    // provider metrics above: it is exactly what the provider-credit alert watches for.
+    if status == reqwest::StatusCode::PAYMENT_REQUIRED {
+        return crate::signin::api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider_unavailable",
+            "The model provider is unavailable right now; try again shortly.",
+        );
+    }
     let upstream_marks = upstream_marks(upstream.headers());
     let mut resp_headers = HeaderMap::new();
     for (k, v) in upstream.headers() {
@@ -2193,6 +2204,46 @@ mod usage_tests {
             10.0,
             "recording failed requests must not introduce new account debits"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_upstream_402_is_not_a_user_credit_refusal() {
+        use crate::state::{test_support::test_state, AuthMode};
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::PAYMENT_REQUIRED,
+                    axum::Json(json!({"error":{"message":"Insufficient credits"}})),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut state = test_state(AuthMode::Github);
+        let mut cfg = (*state.cfg).clone();
+        cfg.openai_base = base;
+        cfg.openai_key = Some("test".into());
+        state.cfg = std::sync::Arc::new(cfg);
+        let response = openai(
+            State(state),
+            Principal::Admin,
+            Path("chat/completions".into()),
+            HeaderMap::new(),
+            Bytes::from_static(br#"{"model":"m"}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["type"], "provider_unavailable");
+        assert!(!body.to_string().contains("credits_exhausted"));
         server.abort();
     }
 

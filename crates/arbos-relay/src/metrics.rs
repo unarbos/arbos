@@ -1801,7 +1801,7 @@ arbos_agentd_turn_duration_seconds_bucket{le=\"2.5\"} 1
             r#"{"model":"engy/glm-5.3","messages":[]}"#.into(),
         )
         .await;
-        assert_eq!(res.status(), 402);
+        assert_eq!(res.status(), 503, "the provider's 402 is not the user's");
         assert_eq!(count(), before + 1.0);
         let text = render(&state);
         assert!(!text.contains("glm-5.3") && !text.contains("engy-key"));

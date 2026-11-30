@@ -1912,6 +1912,9 @@ impl ModelError {
         if let Some(b) = crate::budget::Refusal::classify(&self.detail) {
             return b.chat_line(owner);
         }
+        if self.detail.contains("provider_unavailable") {
+            return "The model provider is unavailable right now. Try again shortly.".to_owned();
+        }
         if let Some((notice, _)) = classify_hard_limit(&self.detail) {
             return notice.to_owned();
         }
@@ -1926,6 +1929,7 @@ impl ModelError {
     /// one message, so it says the started work did not finish rather than "I couldn't answer".
     pub fn chat_line_after_ack(&self, owner: &str, context_replaced: bool) -> String {
         if self.refusal
+            || self.detail.contains("provider_unavailable")
             || crate::budget::Refusal::classify(&self.detail).is_some()
             || classify_hard_limit(&self.detail).is_some()
             || crate::disk::is_enospc(&self.detail)
@@ -17837,6 +17841,17 @@ mod tests {
     /// The hard-limit lane read a spend limit out of any error carrying "spend" and "cap"
     /// anywhere in it, so unrelated failures stopped work that no limit could stop.
     #[test]
+    fn a_provider_outage_line_is_not_a_user_credit_refusal() {
+        let m = ModelError {
+            detail: r#"model call failed: HTTP 503: {"error":{"message":"The model provider is unavailable right now; try again shortly.","type":"provider_unavailable"}}"#.to_owned(),
+            refusal: false,
+        };
+        let want = "The model provider is unavailable right now. Try again shortly.";
+        assert_eq!(m.chat_line_for("Your", false), want);
+        assert_eq!(m.chat_line_after_ack("Your", false), want);
+    }
+
+    #[test]
     fn an_unlimited_account_is_never_told_it_hit_a_spend_limit() {
         use crate::budget::Refusal;
 
@@ -17863,11 +17878,11 @@ mod tests {
                 Refusal::DailyCap,
             ),
             (
-                "HTTP 402: your credits are used up (balance $0.00); ask for a top-up",
+                r#"model call failed: HTTP 402: {"error":{"message":"your credits are used up (balance $0.00); ask for a top-up","type":"credits_exhausted"}}"#,
                 Refusal::CreditsExhausted,
             ),
             (
-                "HTTP 503: Arbos is in read-only mode: the global daily spend cap of $500.00 was reached",
+                r#"HTTP 503: {"error":{"message":"Arbos is in read-only mode: the global daily spend cap of $500.00 was reached","type":"read_only"}}"#,
                 Refusal::ReadOnly,
             ),
         ] {
