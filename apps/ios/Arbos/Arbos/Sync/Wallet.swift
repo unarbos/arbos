@@ -433,8 +433,8 @@ extension AppModel {
             registrations[approvalId] = .failed("Set up your wallet first.")
             return
         }
-        registrations[approvalId] = .quoting
         guard let work = accountWork() else { return }
+        registrations[approvalId] = .quoting
         Task { @MainActor in
             do {
                 guard let fee = UInt64(try await walletRegistrationFee(netuid: registration.netuid)) else {

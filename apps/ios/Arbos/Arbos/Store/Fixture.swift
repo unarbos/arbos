@@ -113,6 +113,21 @@ extension AppModel {
             allMessages[c]?.append(assistant("c8", c, "On it.", at: t0 + 131_000))
             allMessages[c]?.append(shellCard("c9", c, at: t0 + 132_000))
         }
+        // Subnet registration rig (`ARBOS_FIXTURE_SUBNET_REGISTER=<hotkey>`): the money card.
+        if let hotkey = DebugHooks.fixtureSubnetRegister {
+            allMessages[c]?.removeAll { $0.id == "c6" }
+            let pm: [String: Any] = [
+                "id": "r1-ap", "kind": "approval", "approvalId": "r1-approval", "state": "pending",
+                "title": "Register a miner on subnet 1", "risk": "money", "summary": "mine with the home GPUs",
+                "payload": ["kind": "subnet_register", "netuid": 1, "hotkey": hotkey, "reason": "mine with the home GPUs",
+                            "agent": "Comms", "projectId": "fx-comms", "chatId": c,
+                            "answers": [["id": "approve", "label": "Register"], ["id": "deny", "label": "Not now"]]] as [String: Any],
+            ]
+            allMessages[c]?.append(Message(id: "r1", chatId: c, role: .assistant, sender: "agent", status: .done, turn: .reply,
+                                           decision: "approval", subagentId: nil, subagentName: nil, inReplyTo: nil, usage: [:],
+                                           model: nil, createdAt: t0 + 132_000, completedAt: t0 + 132_000, pending: false,
+                                           parts: [DocJSON.part(pm)], hiddenCount: 0))
+        }
         // Secret hand-off rig (`ARBOS_FIXTURE_SECRET_HANDOFF=offer|saved|ghost|detect`).
         if let mode = DebugHooks.fixtureSecretHandoff {
             allMessages[c]?.removeAll { $0.id == "c6" }

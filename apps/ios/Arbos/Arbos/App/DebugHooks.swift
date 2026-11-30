@@ -58,6 +58,8 @@ enum DebugHooks {
     /// Secret hand-off rig: the Comms chat ends with the request card (`offer` / `saved`), the
     /// "save this" ghost row (`ghost`) or the offer card for a pasted key (`detect`).
     static var fixtureSecretHandoff: String? { value("ARBOS_FIXTURE_SECRET_HANDOFF") }
+    /// `ARBOS_FIXTURE_SUBNET_REGISTER=<ss58 hotkey>`: Comms asks to register that hotkey on subnet 1.
+    static var fixtureSubnetRegister: String? { value("ARBOS_FIXTURE_SUBNET_REGISTER") }
     /// `ARBOS_FIXTURE_COMPOSER_ATTACHMENT=<n>`: open with n pictures already staged in the
     /// composer. The real route to a staged picture is the system photo picker, which a UI
     /// test cannot drive and a capture cannot reproduce twice the same way. A count rather
