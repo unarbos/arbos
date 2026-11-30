@@ -59,10 +59,10 @@ use super::diagnostics;
 use super::doc::ChatDoc;
 use super::dto::{
     account_view_from_me, apply_machine_status, chat_from_create, chat_from_dto,
-    connectors_view_from_dto, credentials_from_token, local_view_from_dto, merge_chats,
-    merged_unread, model_ids_from_dto, people_space_from, project_from_dto, relay_unread_for,
-    remap_queued_send_targets, routine_from_dto, secrets_view_from_dto, skill_from_dto,
-    transcript_text, voices_from_dto,
+    connectors_view_from_dto, credentials_from_token, deposit_from_value, local_view_from_dto,
+    merge_chats, merged_unread, model_ids_from_dto, people_space_from, project_from_dto,
+    relay_unread_for, remap_queued_send_targets, routine_from_dto, secrets_view_from_dto,
+    skill_from_dto, transcript_text, voices_from_dto,
 };
 use super::store::{self, Store};
 use super::user_error::{ErrorClass, Fault, UserError};
@@ -10411,6 +10411,12 @@ fn handle_command(shared: &Arc<Shared>, cmd: ClientCommand) {
                 refresh_devices(&shared).await;
             });
         }
+        ClientCommand::DepositRefresh => {
+            let shared = shared.clone();
+            let _ = shared.clone().spawn(async move {
+                refresh_deposit(&shared).await;
+            });
+        }
         ClientCommand::DeviceRevoke { id } => {
             let shared = shared.clone();
             let _ = shared.clone().spawn(async move {
@@ -11447,6 +11453,26 @@ async fn refresh_devices(shared: &Arc<Shared>) {
         Err(err) => Err(UserError::classify("load your devices", &err)),
     };
     let _ = shared.events.send(SyncEvent::Devices(result));
+}
+
+/// Settings → Credits (`GET /me/credits/deposit`): where to send TAO and my deposits. A 404 is
+/// a relay that takes no deposits, not a failure.
+async fn refresh_deposit(shared: &Arc<Shared>) {
+    const VERB: &str = "load your deposits";
+    let result = match shared.get_json("/me/credits/deposit").await {
+        Ok(value) => deposit_from_value(value)
+            .map(Some)
+            .map_err(|e| UserError::from_text(VERB, format!("unexpected reply: {e}"))),
+        Err(err)
+            if err
+                .downcast_ref::<RelayError>()
+                .is_some_and(|e| e.status == 404) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(UserError::classify(VERB, &err)),
+    };
+    let _ = shared.events.send(SyncEvent::Deposit(result));
 }
 
 /// Settings → Agent access link (`GET /me/agent-links`): every agent token of

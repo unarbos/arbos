@@ -20,6 +20,7 @@ pub mod composer;
 pub mod connect_agent;
 pub mod connectors;
 pub mod create_entity;
+pub mod deposit;
 pub mod devices;
 pub mod dropzone;
 pub mod error_note;

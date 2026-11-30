@@ -2371,6 +2371,11 @@ fn handle_command(shared: &Arc<Shared>, cmd: ClientCommand) {
             emit_shell_grants(shared, &project_id);
         }
         ClientCommand::DevicesRefresh => emit_devices(shared),
+        ClientCommand::DepositRefresh => {
+            let _ = shared
+                .events
+                .send(SyncEvent::Deposit(Ok(Some(seed_deposit()))));
+        }
         ClientCommand::DeviceRevoke { id } => {
             // The relay refuses to revoke the caller's own device through this
             // path (Sign out does that); the fixture mirrors it.
@@ -3146,6 +3151,37 @@ pub fn seed_agent_links() -> Vec<crate::model::AgentLinkView> {
             ..link("dev-fx-grokbot", "GrokBot-Arbos", "read")
         },
     ]
+}
+
+/// Deposits are on, no wallet linked, TAO at $308.50, and one deposit in each state: waiting,
+/// credited, held. The addresses are Substrate's development accounts.
+pub fn seed_deposit() -> crate::model::DepositInfo {
+    use crate::model::Deposit;
+    crate::model::DepositInfo {
+        address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY".into(),
+        linked: None,
+        deposits: vec![
+            Deposit {
+                block: 7_204_118,
+                rao: 30_000_000,
+                ..Default::default()
+            },
+            Deposit {
+                block: 7_198_402,
+                rao: 250_000_000,
+                usd: Some(77.13),
+                credited_at: Some(now_ms() as i64 - 86_400_000),
+                held: false,
+            },
+            Deposit {
+                block: 7_101_990,
+                rao: 40_000_000_000,
+                held: true,
+                ..Default::default()
+            },
+        ],
+        tao_usd: Some(308.5),
+    }
 }
 
 /// Three devices: this Mac (current), an iPhone seen an hour ago, and a

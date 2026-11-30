@@ -1188,6 +1188,17 @@ impl From<&LocalDeviceDto> for LocalDevice {
     }
 }
 
+/// `GET /me/credits/deposit` → the deposit view. The address is where the user's money goes,
+/// so a reply whose address is not a Bittensor address (checksum included) is refused whole;
+/// a price that is not a positive number is no price.
+pub fn deposit_from_value(value: Value) -> Result<crate::model::DepositInfo, String> {
+    let mut info: crate::model::DepositInfo =
+        serde_json::from_value(value).map_err(|e| e.to_string())?;
+    arbos_wallet::parse_address(&info.address).map_err(|e| e.to_string())?;
+    info.tao_usd = info.tao_usd.filter(|p| p.is_finite() && *p > 0.0);
+    Ok(info)
+}
+
 pub fn local_view_from_dto(d: &LocalDevicesDto, relay_url: &str) -> LocalView {
     LocalView {
         devices: d.items.iter().map(LocalDevice::from).collect(),
@@ -1215,6 +1226,47 @@ mod tests {
 
     fn load_json<T: serde::de::DeserializeOwned>(name: &str) -> T {
         serde_json::from_str(&fixture(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
+
+    /// The relay's reply as `deposits::info` writes it.
+    #[test]
+    fn a_deposit_reply_is_read_and_a_bad_address_or_price_is_not_shown() {
+        const ADDRESS: &str = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
+        let reply = |address: &str, tao_usd: Value| {
+            serde_json::json!({
+                "address": address, "linked": null, "tao_usd": tao_usd,
+                "deposits": [
+                    {"block": 9, "rao": 500_000_000, "usd": null, "credited_at": null, "held": false},
+                    {"block": 7, "rao": 1_000_000_000, "usd": 308.5, "credited_at": 1_700_000_000, "held": false},
+                ],
+            })
+        };
+        let info = deposit_from_value(reply(ADDRESS, 308.5.into())).expect("a good reply");
+        assert_eq!(info.address, ADDRESS);
+        assert_eq!(info.linked, None);
+        assert_eq!(info.tao_usd, Some(308.5));
+        assert_eq!(info.deposits.len(), 2);
+        assert_eq!(info.deposits[0].rao, 500_000_000);
+        assert_eq!(info.deposits[1].usd, Some(308.5));
+
+        assert_eq!(
+            deposit_from_value(reply(ADDRESS, Value::Null))
+                .unwrap()
+                .tao_usd,
+            None
+        );
+        assert_eq!(
+            deposit_from_value(reply(ADDRESS, 0.0.into()))
+                .unwrap()
+                .tao_usd,
+            None,
+            "a price of zero is no price"
+        );
+        // One character changed: the checksum no longer holds.
+        let typo = ADDRESS.replace("HGKutQY", "HGKutQZ");
+        assert!(deposit_from_value(reply(&typo, 308.5.into())).is_err());
+        assert!(deposit_from_value(reply("", 308.5.into())).is_err());
+        assert!(deposit_from_value(serde_json::json!({"linked": null})).is_err());
     }
 
     #[test]

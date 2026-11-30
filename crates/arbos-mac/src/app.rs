@@ -888,6 +888,8 @@ pub struct AppState {
     pub secrets: SecretsView,
     /// Settings → Devices (`GET /auth/devices`).
     pub devices: DevicesView,
+    /// Settings → Credits › Add credits (`GET /me/credits/deposit`).
+    pub deposit: crate::model::DepositView,
     /// Settings → Agent access link (`GET /me/agent-links`).
     pub agent_links: AgentLinksView,
     /// The copy sheet over the page, after a mint: the one screen a link's URL
@@ -1393,6 +1395,7 @@ impl AppState {
             connectors: ConnectorsView::default(),
             secrets: SecretsView::default(),
             devices: DevicesView::default(),
+            deposit: Default::default(),
             agent_links: AgentLinksView::default(),
             agent_link_reveal: None,
             project_secrets: std::collections::HashMap::new(),
@@ -1929,6 +1932,7 @@ impl AppState {
         self.connectors = ConnectorsView::default();
         self.secrets = SecretsView::default();
         self.devices = DevicesView::default();
+        self.deposit = Default::default();
         self.agent_links = AgentLinksView::default();
         self.agent_link_reveal = None;
         self.project_secrets.clear();
@@ -3471,6 +3475,23 @@ impl AppState {
                     Err(why) => self.devices.error = Some(why),
                 }
                 self.devices.loaded = true;
+                cx.notify();
+            }
+            SyncEvent::Deposit(result) => {
+                match result {
+                    Ok(info) => {
+                        self.deposit.info = info;
+                        self.deposit.loaded_at = Some(std::time::Instant::now());
+                        self.deposit.error = None;
+                    }
+                    Err(why) => {
+                        // The last price is not shown as today's once a load has failed.
+                        if let Some(info) = self.deposit.info.as_mut() {
+                            info.tao_usd = None;
+                        }
+                        self.deposit.error = Some(why);
+                    }
+                }
                 cx.notify();
             }
             SyncEvent::AgentLinks(result) => {
@@ -8132,6 +8153,10 @@ impl AppState {
                 server_id: server_id.clone(),
             });
         }
+        if page == ProfilePage::Me {
+            // Whether Settings lists Credits: only a relay that takes deposits has the page.
+            self.command(ClientCommand::DepositRefresh);
+        }
         if let ProfilePage::Agent { project_id } = &page {
             // The Details tab's live cards (routines) and the Computer tab's
             // box report ([feedback agent-pane-details-tab-2026-10-24]).
@@ -11873,6 +11898,14 @@ impl AppState {
     pub fn devices_refresh(&mut self, cx: &mut Context<Self>) {
         self.devices.error = None;
         self.command(ClientCommand::DevicesRefresh);
+        cx.notify();
+    }
+
+    /// My pane opened, Settings → Credits is shown, or its Try again: ask the relay where to
+    /// send TAO and for my deposits.
+    pub fn deposit_refresh(&mut self, cx: &mut Context<Self>) {
+        self.deposit.error = None;
+        self.command(ClientCommand::DepositRefresh);
         cx.notify();
     }
 
