@@ -42,20 +42,16 @@ impl Refusal {
     pub fn classify(err: &str) -> Option<Self> {
         let l = err.to_ascii_lowercase();
         // Read-only first: its message quotes the global cap ("daily spend cap").
-        if l.contains("read_only") || l.contains("read-only mode") {
+        if l.contains("read_only") {
             return Some(Self::ReadOnly);
         }
-        // Only codes and wordings the relay actually sends (`credits::refused_response`). It
-        // has no `spend_cap` type — that text is two column names, `spend_cap_usd` and
-        // `spend_cap_daily`, which ride along in ordinary account and project payloads, so
-        // matching it read a refusal out of an error that carried no refusal at all.
-        if l.contains("credits_exhausted")
-            || l.contains("credits are used up")
-            || l.contains("insufficient credits")
-        {
+        // Only the relay's own refusal codes (`credits::refused_response`). An upstream 402 is
+        // about the relay's provider account, not this user's Arbos balance: its wording, such
+        // as OpenRouter's "Insufficient credits", must never arm a per-chat budget block.
+        if l.contains("credits_exhausted") {
             return Some(Self::CreditsExhausted);
         }
-        if l.contains("daily_cap") || l.contains("daily cap") || l.contains("daily spend cap") {
+        if l.contains("daily_cap") {
             return Some(Self::DailyCap);
         }
         None
@@ -259,16 +255,28 @@ mod tests {
         );
         assert_eq!(
             Refusal::classify(
-                "HTTP 402: your credits are used up (balance $0.00); ask for a top-up"
+                r#"model call failed: HTTP 402: {"error":{"message":"your credits are used up (balance $0.00); ask for a top-up","type":"credits_exhausted"}}"#
             ),
             Some(Refusal::CreditsExhausted)
         );
         assert_eq!(
-            Refusal::classify("HTTP 503: Arbos is in read-only mode: the global daily spend cap"),
+            Refusal::classify(
+                r#"HTTP 503: {"error":{"message":"Arbos is in read-only mode: the global daily spend cap","type":"read_only"}}"#
+            ),
             Some(Refusal::ReadOnly)
         );
         assert_eq!(Refusal::classify("HTTP 429 Too Many Requests"), None);
         assert_eq!(Refusal::classify("error sending request"), None);
+    }
+
+    #[test]
+    fn upstream_credit_errors_do_not_arm_a_user_budget_block() {
+        let upstream = r#"model call failed: HTTP 402 Payment Required: {"error":{"message":"Insufficient credits","code":402}}"#;
+        assert_eq!(Refusal::classify(upstream), None);
+        let relay = r#"model call failed: HTTP 402 Payment Required: {"error":{"message":"your credits are used up (balance $0.00); ask for a top-up","type":"credits_exhausted"}}"#;
+        assert_eq!(Refusal::classify(relay), Some(Refusal::CreditsExhausted));
+        let unavailable = r#"model call failed: HTTP 503: {"error":{"message":"The model provider is unavailable right now; try again shortly.","type":"provider_unavailable"}}"#;
+        assert_eq!(Refusal::classify(unavailable), None);
     }
 
     #[test]
