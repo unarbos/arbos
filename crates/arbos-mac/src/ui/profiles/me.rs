@@ -15,6 +15,7 @@ use crate::app::ProfilePage;
 use crate::model::{now_ms, MachineState};
 use crate::sync::user_error::UserError;
 use crate::ui::agent_links;
+use crate::ui::deposit;
 use crate::ui::devices;
 use crate::ui::error_note;
 use crate::ui::glass;
@@ -75,6 +76,7 @@ impl Shell {
             String::new()
         };
         let devices_view = state.devices.clone();
+        let deposit_view = state.deposit.clone();
         let devices_summary = match devices::live(&state.devices.items).count() {
             0 => String::new(),
             1 => "1 device".to_string(),
@@ -211,6 +213,24 @@ impl Shell {
         // ----- Credits page body -------------------------------------------------
         let credits_body = {
             let mut body = div().flex().flex_col().gap(px(22.0));
+            // The page's note: under the pane header, before the first card.
+            if let Some(err) = deposit_view.error.as_ref() {
+                body = body.child(error_note::render(
+                    "deposit-error",
+                    err,
+                    self.deposit_error_details_open,
+                    error_note::Style::Inline,
+                    &theme,
+                    error_note::Handlers::new()
+                        .try_again(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |s, cx| s.deposit_refresh(cx));
+                        }))
+                        .toggle_details(cx.listener(|this, _, _, cx| {
+                            this.deposit_error_details_open = !this.deposit_error_details_open;
+                            cx.notify();
+                        })),
+                ));
+            }
             if let Some(account) = account.as_ref() {
                 let mut group = settings_group(&theme).child(
                     glass::row("Credits", &theme)
@@ -240,6 +260,123 @@ impl Shell {
                         cx.listener(|this, _, window, cx| this.request_top_up(window, cx)),
                     ),
                 )));
+            // Add credits (`ui::deposit`): send TAO to the relay's address. Drawn only on a
+            // relay that takes deposits. After a failed load (the note above) the last answer
+            // stays, without its price (`SyncEvent::Deposit`).
+            if let Some(info) = deposit_view.info.as_ref() {
+                // 48 characters do not fit one line of the pane: two halves, so it is never
+                // truncated.
+                let (first, second) = info.address.split_at(info.address.len() / 2);
+                let address = info.address.clone();
+                let address_row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .min_h(px(kit::ROW_MIN_H))
+                    .px(px(kit::INSET))
+                    .py(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(theme.font_mono)
+                            .text_size(px(TEXT_SMALL))
+                            .text_color(theme.text)
+                            .debug_selector(|| "deposit-address".into())
+                            .child(first.to_string())
+                            .child(second.to_string()),
+                    )
+                    .child(
+                        glass::sheet_button("deposit-copy", "Copy", &theme)
+                            .h(px(28.0))
+                            .flex_shrink_0()
+                            .debug_selector(|| "deposit-copy".into())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_deposit_address(address.clone(), cx)
+                            })),
+                    );
+                let estimate =
+                    deposit::usd_estimate(self.deposit_amount_input.read(cx).text(), info.tao_usd);
+                let amount_row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .min_h(px(kit::ROW_MIN_H))
+                    .px(px(kit::INSET))
+                    .text_size(px(TEXT_BODY))
+                    .text_color(theme.text)
+                    .child(div().flex_shrink_0().child("Amount in TAO"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.deposit_amount_input.clone()),
+                    )
+                    .children(estimate.map(|text| {
+                        value(text, &theme).debug_selector(|| "deposit-estimate".into())
+                    }));
+                let mut rows = vec![
+                    address_row.into_any_element(),
+                    amount_row.into_any_element(),
+                ];
+                let how = match info.linked.as_deref() {
+                    Some(linked) => {
+                        rows.push(
+                            kit::value_row(
+                                "deposit-linked",
+                                "Your wallet",
+                                deposit::short_address(linked),
+                                &theme,
+                            )
+                            .into_any_element(),
+                        );
+                        "Send TAO from your wallet to this address. It becomes credits at TAO's price when it arrives; a transfer from an exchange cannot be credited automatically."
+                    }
+                    None => "A deposit is credited to whoever linked the wallet it was sent from. Link your wallet in the iPhone app before you send; a transfer from an exchange cannot be credited automatically.",
+                };
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(kit::section_title("Add credits", &theme))
+                        .child(kit::section(rows, &theme).mx(px(0.0)).mb(px(0.0)))
+                        .child(
+                            footnote(how.into(), &theme).debug_selector(|| "deposit-how".into()),
+                        ),
+                );
+                let mut list = div()
+                    .flex()
+                    .flex_col()
+                    .child(kit::section_title("Deposits", &theme));
+                if info.deposits.is_empty() {
+                    list = list.child(kit::empty("No deposits yet", &theme));
+                } else {
+                    let rows = info
+                        .deposits
+                        .iter()
+                        .enumerate()
+                        .map(|(i, d)| {
+                            kit::row(
+                                ("deposit", i),
+                                kit::Leading::None,
+                                deposit::tao(d.rao),
+                                Some(deposit::status(d).label().into()),
+                                d.usd
+                                    .filter(|_| d.credited_at.is_some())
+                                    .map(|usd| deposit::usd(usd).into()),
+                                None,
+                                false,
+                                &theme,
+                            )
+                            .into_any_element()
+                        })
+                        .collect();
+                    list = list.child(kit::section(rows, &theme).mx(px(0.0)).mb(px(0.0)));
+                }
+                body = body.child(list);
+            }
             body
         };
 
@@ -1764,8 +1901,22 @@ impl Shell {
                 )
                 .into_any_element(),
             ]));
-            // Secrets · Devices · Agent access link (Credits · Connected apps
-            // hidden until implemented).
+            // Credits, on a relay that takes TAO deposits (or one that failed to say: the
+            // page has the note and Try again). A relay with deposits off has no row.
+            if deposit_view.info.is_some() || deposit_view.error.is_some() {
+                body.push(Section::Card(vec![page_row(
+                    "settings-credits",
+                    "creditcard",
+                    SettingsPage::Credits,
+                    account.as_ref().map(|a| format!("${:.2}", a.balance_usd)),
+                    &theme,
+                    cx,
+                )
+                .debug_selector(|| "settings-credits".into())
+                .into_any_element()]));
+            }
+            // Secrets · Devices · Agent access link (Connected apps hidden until
+            // implemented).
             body.push(Section::Card(vec![
                 page_row(
                     "settings-secrets",
@@ -1876,5 +2027,219 @@ impl Shell {
             self,
             cx,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Settings › Credits › Add credits, drawn headless: the Settings row exists only on a
+    //! relay that takes deposits; the page shows the address, converts a typed amount only
+    //! with a quote, and Copy puts the address on the clipboard; a failed load shows the
+    //! note and drops the last price.
+    use futures::future::BoxFuture;
+    use gpui::{point, px, size, AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
+    use tokio::sync::mpsc;
+
+    use crate::app::{AppState, ProfilePage};
+    use crate::sync::fixture::seed_deposit;
+    use crate::sync::user_error::UserError;
+    use crate::sync::{ClientCommand, SyncEvent, SyncSource};
+    use crate::ui::motion::PulseClock;
+    use crate::ui::shell::{SettingsPage, Shell};
+    use crate::ui::theme::Theme;
+
+    struct Idle;
+
+    impl SyncSource for Idle {
+        fn name(&self) -> &'static str {
+            "idle"
+        }
+
+        fn run(
+            self: Box<Self>,
+            _events: mpsc::UnboundedSender<SyncEvent>,
+            _commands: mpsc::UnboundedReceiver<ClientCommand>,
+        ) -> BoxFuture<'static, anyhow::Result<()>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    fn mount(
+        cx: &mut TestAppContext,
+    ) -> (
+        tokio::runtime::Runtime,
+        Entity<AppState>,
+        Entity<Shell>,
+        &mut VisualTestContext,
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio");
+        let handle = rt.handle().clone();
+        cx.update(|cx| {
+            gpui_tokio::init_from_handle(cx, handle);
+            cx.set_reduce_motion(true);
+            cx.set_global(Theme::dark(crate::ui::theme::Surface::Matte));
+            if !cx.has_global::<PulseClock>() {
+                PulseClock::init(cx);
+            }
+        });
+        let state = cx.new(|cx| AppState::new(Box::new(Idle), cx));
+        let (shell, vcx) = cx.add_window_view(|window, cx| Shell::new(state.clone(), window, cx));
+        vcx.simulate_resize(size(px(1180.0), px(780.0)));
+        state.update(vcx, |s, cx| {
+            s.open_profile(ProfilePage::Me, cx);
+            s.set_profile_tab(1, cx);
+        });
+        settle(&shell, vcx);
+        (rt, state, shell, vcx)
+    }
+
+    fn settle(shell: &Entity<Shell>, vcx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            shell.update(vcx, |_, cx| cx.notify());
+            vcx.run_until_parked();
+        }
+    }
+
+    fn open_credits(shell: &Entity<Shell>, vcx: &mut VisualTestContext) {
+        shell.update_in(vcx, |this, window, cx| {
+            this.open_settings_page(SettingsPage::Credits, window, cx)
+        });
+        settle(shell, vcx);
+    }
+
+    #[gpui::test]
+    fn settings_lists_credits_only_on_a_relay_that_takes_deposits(cx: &mut TestAppContext) {
+        let (_rt, state, shell, vcx) = mount(cx);
+        assert!(
+            vcx.debug_bounds("settings-credits").is_none(),
+            "no answer yet, or deposits are off (404): no entry point"
+        );
+        state.update(vcx, |s, cx| {
+            s.deposit.info = Some(seed_deposit());
+            cx.notify();
+        });
+        settle(&shell, vcx);
+        assert!(vcx.debug_bounds("settings-credits").is_some());
+    }
+
+    #[gpui::test]
+    fn the_page_shows_the_address_converts_with_a_quote_and_copies(cx: &mut TestAppContext) {
+        let (_rt, state, shell, vcx) = mount(cx);
+        let info = seed_deposit();
+        let address = info.address.clone();
+        state.update(vcx, |s, cx| {
+            s.deposit.info = Some(info);
+            cx.notify();
+        });
+        open_credits(&shell, vcx);
+        assert!(vcx.debug_bounds("deposit-address").is_some());
+        assert!(
+            vcx.debug_bounds("deposit-how").is_some(),
+            "the wallet sentence"
+        );
+        assert!(
+            vcx.debug_bounds("deposit-estimate").is_none(),
+            "nothing typed, nothing converted"
+        );
+
+        shell.update(vcx, |this, cx| {
+            this.deposit_amount_input
+                .update(cx, |input, cx| input.set_text("0.03".into(), cx));
+        });
+        settle(&shell, vcx);
+        assert!(vcx.debug_bounds("deposit-estimate").is_some());
+
+        // The quote goes: the number goes with it.
+        state.update(vcx, |s, cx| {
+            s.deposit.info.as_mut().unwrap().tao_usd = None;
+            cx.notify();
+        });
+        settle(&shell, vcx);
+        assert!(vcx.debug_bounds("deposit-estimate").is_none());
+
+        let copy = vcx.debug_bounds("deposit-copy").expect("Copy");
+        vcx.simulate_click(
+            point(
+                copy.left() + copy.size.width / 2.0,
+                copy.top() + copy.size.height / 2.0,
+            ),
+            Modifiers::default(),
+        );
+        settle(&shell, vcx);
+        assert_eq!(
+            vcx.read_from_clipboard().and_then(|item| item.text()),
+            Some(address)
+        );
+        assert!(
+            state.read_with(&*vcx, |s, _| s
+                .notices
+                .iter()
+                .any(|n| n.text == "Deposit address copied")),
+            "the app's toast says so"
+        );
+    }
+
+    #[gpui::test]
+    fn a_failed_load_keeps_the_row_and_shows_the_note_not_the_address(cx: &mut TestAppContext) {
+        let (_rt, state, shell, vcx) = mount(cx);
+        state.update(vcx, |s, cx| {
+            s.deposit.error = Some(UserError::from_text(
+                "load your deposits",
+                "operation timed out",
+            ));
+            cx.notify();
+        });
+        settle(&shell, vcx);
+        assert!(vcx.debug_bounds("settings-credits").is_some());
+        // Opening the page asks again and clears the note until the answer; put it back as
+        // the relay's second failure would.
+        open_credits(&shell, vcx);
+        state.update(vcx, |s, cx| {
+            s.deposit.error = Some(UserError::from_text(
+                "load your deposits",
+                "operation timed out",
+            ));
+            cx.notify();
+        });
+        settle(&shell, vcx);
+        assert!(vcx.debug_bounds("deposit-error").is_some());
+        assert!(vcx.debug_bounds("deposit-address").is_none());
+    }
+
+    #[gpui::test]
+    fn a_load_that_fails_after_one_that_worked_drops_the_price(cx: &mut TestAppContext) {
+        let (_rt, state, shell, vcx) = mount(cx);
+        let timed_out = || UserError::from_text("load your deposits", "operation timed out");
+        state.update(vcx, |s, cx| {
+            s.apply(SyncEvent::Deposit(Ok(Some(seed_deposit()))), cx);
+            s.apply(SyncEvent::Deposit(Err(timed_out())), cx);
+        });
+        open_credits(&shell, vcx);
+        state.update(vcx, |s, cx| {
+            s.apply(SyncEvent::Deposit(Err(timed_out())), cx)
+        });
+        shell.update(vcx, |this, cx| {
+            this.deposit_amount_input
+                .update(cx, |input, cx| input.set_text("0.03".into(), cx));
+        });
+        settle(&shell, vcx);
+        assert!(vcx.debug_bounds("deposit-error").is_some());
+        assert!(
+            vcx.debug_bounds("deposit-address").is_some(),
+            "the address does not change; it stays"
+        );
+        assert!(
+            vcx.debug_bounds("deposit-estimate").is_none(),
+            "never a stale number"
+        );
+
+        // Deposits turned off on the relay (404): the page's section goes.
+        state.update(vcx, |s, cx| s.apply(SyncEvent::Deposit(Ok(None)), cx));
+        settle(&shell, vcx);
+        assert!(vcx.debug_bounds("deposit-address").is_none());
+        assert!(vcx.debug_bounds("deposit-error").is_none());
     }
 }

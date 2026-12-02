@@ -3582,6 +3582,49 @@ pub struct DevicesView {
     pub error: Option<crate::sync::user_error::UserError>,
 }
 
+/// One TAO transfer to the relay's deposit address (`GET /me/credits/deposit` item).
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+pub struct Deposit {
+    pub block: i64,
+    /// 1e-9 TAO.
+    pub rao: i64,
+    /// What it was credited as; none until it is.
+    #[serde(default)]
+    pub usd: Option<f64>,
+    #[serde(default)]
+    pub credited_at: Option<i64>,
+    /// Above the relay's review cap: a person grants it by hand.
+    #[serde(default)]
+    pub held: bool,
+}
+
+/// Paying for credits with TAO (`GET /me/credits/deposit`).
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+pub struct DepositInfo {
+    /// Where to send TAO.
+    pub address: String,
+    /// The wallet address this account is credited from, when one is linked.
+    #[serde(default)]
+    pub linked: Option<String>,
+    /// Newest first.
+    #[serde(default)]
+    pub deposits: Vec<Deposit>,
+    /// TAO's price, at most a minute old when read; none while the relay has no quote.
+    #[serde(default)]
+    pub tao_usd: Option<f64>,
+}
+
+/// Settings → Credits › Add credits state. `info` is none until the first answer, and stays
+/// none on a relay that takes no deposits (404): then there is no entry point.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DepositView {
+    pub info: Option<DepositInfo>,
+    /// When `info` was read: its price is that old.
+    pub loaded_at: Option<std::time::Instant>,
+    /// Why it could not be read, when it could not.
+    pub error: Option<crate::sync::user_error::UserError>,
+}
+
 /// One agent token of my account (`GET /me/agent-links`). Covers both the
 /// agent access links and the read-only reader tokens that predate them; the
 /// relay tells them apart with `origin` and this section lists both, because

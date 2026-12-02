@@ -567,6 +567,9 @@ pub enum SyncEvent {
     Secrets(SecretsView),
     /// Settings → Devices: this account's signed-in devices, or why they could not be read.
     Devices(Result<Vec<DeviceView>, UserError>),
+    /// Settings → Credits: where to send TAO and my deposits (`GET /me/credits/deposit`);
+    /// `Ok(None)` when the relay takes no deposits.
+    Deposit(Result<Option<crate::model::DepositInfo>, UserError>),
     /// Settings → Agent access link: every agent token of the account, or why
     /// the list could not be read (`GET /me/agent-links`).
     AgentLinks(Result<Vec<crate::model::AgentLinkView>, UserError>),
@@ -1311,6 +1314,9 @@ pub enum ClientCommand {
     SecretsRefresh,
     /// Settings → Devices opened or asked for a refresh (`GET /auth/devices`).
     DevicesRefresh,
+    /// My pane or Settings → Credits asked for the deposit address and my deposits
+    /// (`GET /me/credits/deposit`).
+    DepositRefresh,
     /// Settings → Devices: sign another device out (`DELETE /auth/devices/{id}`).
     DeviceRevoke {
         id: Id,

@@ -33,6 +33,7 @@ use crate::ui::composer::{self, Composer, ComposerEvent, ComposerInput};
 use crate::ui::connect_agent;
 use crate::ui::connectors::{ConnectorsEvent, ConnectorsPanel};
 use crate::ui::create_entity::{self, Kind as CreateKind};
+use crate::ui::deposit;
 use crate::ui::dropzone;
 use crate::ui::error_note;
 use crate::ui::feedback::{FeedbackSheet, SendFeedback};
@@ -121,8 +122,7 @@ const SETTINGS_WIDTH: f32 = crate::ui::profiles::SHEET_WIDTH;
 pub(crate) enum SettingsPage {
     #[default]
     Root,
-    /// Hidden from Settings until credits UI ships again.
-    #[allow(dead_code)]
+    /// Listed only on a relay that takes TAO deposits (`AppState::deposit`).
     Credits,
     Machine,
     Appearance,
@@ -498,6 +498,16 @@ pub struct Shell {
     /// Settings › Machine: a `GET /machine/debug` poll loop is running (`machine::POLL_MS`);
     /// the loop stops itself when the page is no longer shown.
     machine_polling: bool,
+    /// Settings › Credits: the TAO amount typed into Add credits (shown in dollars beside it).
+    pub(crate) deposit_amount_input: Entity<ComposerInput>,
+    /// Settings › Credits: when the deposit address was last copied; the page asks the relay
+    /// again for `deposit::AFTER_COPY` after it.
+    deposit_copied_at: Option<std::time::Instant>,
+    /// Settings › Credits: the tick loop is running (`deposit::POLL_MS`); it stops itself when
+    /// the page is no longer shown.
+    deposit_polling: bool,
+    /// Settings › Credits: the load-failure note's Details disclosure.
+    pub(crate) deposit_error_details_open: bool,
     /// Rig: `ARBOS_PROFILE_SCROLL=bottom` — a freshly opened agent pane starts scrolled to
     /// its end (Permissions · Profile sit below the fold on the 1440×900 rig display).
     profile_open_at_bottom: bool,
@@ -904,6 +914,10 @@ impl Shell {
         }
         cx.observe(&agent_link_name_input, |_, _, cx| cx.notify())
             .detach();
+        let deposit_amount_input = cx.new(ComposerInput::new);
+        deposit_amount_input.update(cx, |input, _| input.set_placeholder("0.0"));
+        cx.observe(&deposit_amount_input, |_, _, cx| cx.notify())
+            .detach();
         let model_search_input = cx.new(ComposerInput::new);
         {
             let weak = cx.weak_entity();
@@ -1297,6 +1311,10 @@ impl Shell {
             // page's People / Activity cards sit below the fold on the rig).
             machine_breakdown_open: false,
             machine_polling: false,
+            deposit_amount_input,
+            deposit_copied_at: None,
+            deposit_polling: false,
+            deposit_error_details_open: false,
             settings_open_at_bottom: open_settings.as_deref() == Some("bottom")
                 || std::env::var("ARBOS_OPEN_SETTINGS_BOTTOM").is_ok_and(|v| v == "1"),
             profile_open_at_bottom: std::env::var("ARBOS_PROFILE_SCROLL")
@@ -1428,6 +1446,7 @@ impl Shell {
             || focused(&self.avatar_prompt_input)
             || focused(&self.model_search_input)
             || focused(&self.agent_link_name_input)
+            || focused(&self.deposit_amount_input)
             || focused(&self.tab_rename_input)
             || focused(&self.feedback.read(cx).note)
             || self.connectors.read(cx).input_focused(window, cx)
@@ -1509,12 +1528,12 @@ impl Shell {
         self.hide_settings_page(cx);
         match page {
             SettingsPage::Root
-            | SettingsPage::Credits
             | SettingsPage::Machine
             | SettingsPage::Appearance
             | SettingsPage::Notifications
             | SettingsPage::Updates
             | SettingsPage::About => {}
+            SettingsPage::Credits => self.state.update(cx, |s, cx| s.deposit_refresh(cx)),
             SettingsPage::Devices => self.state.update(cx, |s, cx| s.devices_refresh(cx)),
             SettingsPage::AgentLinks => self.state.update(cx, |s, cx| s.agent_links_refresh(cx)),
             SettingsPage::Connectors => self.connectors.update(cx, |p, cx| {
@@ -1642,6 +1661,63 @@ impl Shell {
                 .await;
         })
         .detach();
+    }
+
+    // ----- Settings › Credits › Add credits (`ui::deposit`) ----------------------------
+
+    /// Called from the Credits page's render: a tick every `deposit::POLL_MS` while the page
+    /// is shown, which asks the relay again only when `deposit::should_poll` says so (a
+    /// deposit is waiting, the address was just copied, or the price beside a typed amount
+    /// is a minute old). The loop ends itself the first tick the page is gone.
+    pub(crate) fn ensure_deposit_poll(&mut self, cx: &mut Context<Self>) {
+        if self.deposit_polling {
+            return;
+        }
+        self.deposit_polling = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(deposit::POLL_MS))
+                .await;
+            let keep = this.update(cx, |this, cx| {
+                let on_page = this.settings_page == SettingsPage::Credits
+                    && this.state.read(cx).profile == Some(ProfilePage::Me);
+                if !on_page {
+                    this.deposit_polling = false;
+                    this.deposit_copied_at = None;
+                    return false;
+                }
+                let copied_ago = this.deposit_copied_at.map(|at| at.elapsed());
+                let amount = this.deposit_amount_input.read(cx).text().to_string();
+                this.state.update(cx, |s, _| {
+                    let Some(info) = s.deposit.info.as_ref() else {
+                        return;
+                    };
+                    let shown_quote_age = deposit::usd_estimate(&amount, info.tao_usd)
+                        .and(s.deposit.loaded_at)
+                        .map(|at| at.elapsed());
+                    if deposit::should_poll(&info.deposits, copied_ago, shown_quote_age) {
+                        s.command(ClientCommand::DepositRefresh);
+                    }
+                });
+                true
+            });
+            if !keep.unwrap_or(false) {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// Copy the deposit address, say so, and ask the relay again now and for
+    /// `deposit::AFTER_COPY`: the transfer usually follows the copy.
+    pub(crate) fn copy_deposit_address(&mut self, address: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(address));
+        self.deposit_copied_at = Some(std::time::Instant::now());
+        self.state.update(cx, |s, cx| {
+            s.push_notice("Deposit address copied");
+            s.command(ClientCommand::DepositRefresh);
+            cx.notify();
+        });
     }
 
     pub(crate) fn toggle_machine_breakdown(&mut self, cx: &mut Context<Self>) {
@@ -5629,6 +5705,9 @@ impl Render for Shell {
             }
             if page == ProfilePage::Me && self.settings_page == SettingsPage::Machine {
                 self.ensure_machine_poll(cx);
+            }
+            if page == ProfilePage::Me && self.settings_page == SettingsPage::Credits {
+                self.ensure_deposit_poll(cx);
             }
             let pane_width = self.pane_width(&page);
             match (profiles::pane(&page, self, cx), frame.pane_sliding) {
