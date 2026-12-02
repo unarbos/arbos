@@ -400,7 +400,7 @@ pub async fn info(State(state): State<AppState>, principal: Principal) -> Respon
     };
     let root = state.cfg.deposit_root.as_deref();
     let root = root.and_then(crate::wallets::public_key);
-    if root.is_none() && state.cfg.deposit_address.is_none() {
+    if !takes_deposits(&state) {
         return deposits_off();
     }
     let found = state.db.wallet(user_id).and_then(|linked| {
@@ -518,6 +518,11 @@ fn sale_quote(reply: &Value, tao_usd: Option<f64>, max_tao: f64) -> Option<Value
     }))
 }
 
+/// Does this relay take deposits at all: at the treasury, at users' own addresses, or both?
+fn takes_deposits(state: &AppState) -> bool {
+    state.cfg.deposit_address.is_some() || state.cfg.deposit_root.is_some()
+}
+
 fn deposits_off() -> Response {
     api_error(
         StatusCode::NOT_FOUND,
@@ -545,7 +550,7 @@ pub async fn subnets(State(state): State<AppState>, principal: Principal) -> Res
             "a signed-in device is required",
         );
     }
-    if state.cfg.deposit_address.is_none() || state.cfg.backprop_api_key.is_none() {
+    if !takes_deposits(&state) || state.cfg.backprop_api_key.is_none() {
         return deposits_off();
     }
     let list = cached("subnets".into(), Duration::from_secs(60), async {
@@ -584,7 +589,7 @@ pub async fn quote(
             "a signed-in device is required",
         );
     }
-    if state.cfg.deposit_address.is_none() || state.cfg.backprop_api_key.is_none() {
+    if !takes_deposits(&state) || state.cfg.backprop_api_key.is_none() {
         return deposits_off();
     }
     // No more alpha than TAO can ever exist: Backprop's own ceiling for an amount.
