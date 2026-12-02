@@ -1,6 +1,7 @@
 // Wallet surfaces: the Settings page, the once-only phrase sheet, the restore sheet, the cheque
 // card in a chat and the sheet that writes one. The model side is Sync/Wallet.swift.
 
+import CoreImage.CIFilterBuiltins
 import LocalAuthentication
 import SwiftUI
 import UIKit
@@ -112,6 +113,224 @@ struct WalletPage: View {
         case "locked": return "Needs your phrase"
         case "off": return "Off"
         default: return "—"
+        }
+    }
+}
+
+// MARK: Settings → Credits → Add credits
+
+/// Pay for credits with TAO (`crates/arbos-relay/src/deposits.rs`): where to send it, and what
+/// became of each deposit. The relay credits whoever linked the wallet a deposit came from.
+/// Nothing here sends TAO: the app moves none while `Wallet.chequesEnabled` is off.
+struct DepositPage: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.theme) private var theme
+    /// What the Credits page already loaded; nil loads here.
+    @State var info: DepositInfo?
+    @State private var qr: UIImage?
+    @State private var amount = ""
+    @State private var copied = false
+    @State private var copiedAt: Date?
+    @State private var linking = false
+    @State private var confirmUnlink = false
+    @State private var error: UserError?
+    @State private var errorDetailsOpen = false
+
+    static let unlinkConfirm = ConfirmSpec(
+        title: "Unlink this wallet?",
+        message: "Deposits sent from it will no longer be credited to you, and people you chat with will no longer see its address.",
+        action: "Unlink")
+
+    var body: some View {
+        SettingsPage(title: "Add credits") {
+            if let error {
+                ErrorNote(id: "deposit-error", error: error, detailsOpen: $errorDetailsOpen, onTryAgain: { Task { await load() } })
+            }
+            SettingsGroup {
+                SettingsValueRow("Balance", value: model.credits.map { DepositInfo.dollars($0.balanceUsd) } ?? "Not available yet")
+            }
+            if let info {
+                wallet(info)
+                address(info)
+                converter(info)
+                if !info.deposits.isEmpty {
+                    SettingsGroup(header: "Deposits") {
+                        ForEach(Array(info.deposits.enumerated()), id: \.offset) { _, deposit in
+                            PaneRow(title: deposit.tao, subtitle: deposit.status.rawValue, value: deposit.usd.map(DepositInfo.dollars))
+                                .accessibilityElement(children: .combine)
+                        }
+                    }
+                    .accessibilityIdentifier("deposit-list")
+                    // `ARBOS_SETTINGS_SCROLL=deposits` lands here (rig).
+                    .id("deposits")
+                }
+            } else if error == nil {
+                SettingsGroup { SettingsValueRow("Deposit address", value: "Loading…") }
+            }
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .confirm(Self.unlinkConfirm, isPresented: $confirmUnlink, perform: unlink)
+        .task(id: info?.address) { qr = info.flatMap { Self.qr($0.address) } }
+        // The poll: restarted when the address is copied or a deposit starts or stops waiting,
+        // and cancelled by SwiftUI the moment the page leaves the screen.
+        .task(id: [copiedAt?.timeIntervalSince1970 ?? 0, info?.deposits.contains { $0.status == .waiting } == true ? 1 : 0]) {
+            if info == nil { await load() }
+            while info?.shouldPoll(copiedAt: copiedAt, now: Date()) == true {
+                try? await Task.sleep(for: .seconds(DepositInfo.pollSeconds))
+                guard !Task.isCancelled else { return }
+                await load()
+            }
+        }
+    }
+
+    @ViewBuilder private func wallet(_ info: DepositInfo) -> some View {
+        let exchange = "A deposit sent from an exchange can't be credited automatically."
+        if let linked = info.linked {
+            SettingsGroup(footer: "Send from this wallet and the deposit is credited to you. \(exchange) People you have a direct chat with can see this address.") {
+                SettingsValueRow("Linked wallet", value: WalletPage.short(linked))
+                SettingsActionRow(title: linking ? "Unlinking…" : "Unlink wallet", destructive: true, disabled: linking) { confirmUnlink = true }
+                    .accessibilityIdentifier("deposit-unlink")
+            }
+        } else {
+            SettingsGroup(footer: "A deposit is credited to whoever linked the wallet it was sent from, so link yours before you send. \(exchange) People you have a direct chat with can see a linked address.") {
+                if model.walletPhrase != nil {
+                    SettingsActionRow(title: linking ? "Linking…" : "Link my Arbos wallet", disabled: linking, action: link)
+                        .accessibilityIdentifier("deposit-link")
+                } else {
+                    SettingsActionRow(title: "Enter recovery phrase") { model.walletPrompt = .restore }
+                }
+            }
+        }
+    }
+
+    private func address(_ info: DepositInfo) -> some View {
+        SettingsGroup(header: "Send TAO to", footer: "Send only TAO on Bittensor to this address. Credits are added at TAO's price when the deposit arrives.") {
+            VStack(spacing: 16) {
+                if let qr {
+                    // Black on white with its quiet zone, in either theme: what a scanner needs.
+                    Image(uiImage: qr).interpolation(.none).resizable().scaledToFit()
+                        .frame(width: 176, height: 176)
+                        .padding(12)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white))
+                        .accessibilityLabel("QR code of the deposit address")
+                }
+                // The whole address, never shortened: this is where the money goes. Two even
+                // lines: left to wrap, the text system hyphenates it, and an address has no hyphen.
+                Text("\(info.address.prefix(info.address.count / 2))\n\(info.address.dropFirst(info.address.count / 2))")
+                    .font(.system(.footnote, design: .monospaced)).foregroundStyle(theme.text)
+                    .multilineTextAlignment(.center)
+                    .accessibilityLabel("Deposit address")
+                    .accessibilityValue(info.address)
+                    .accessibilityIdentifier("deposit-address")
+                Button { copy(info.address) } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: copied ? "checkmark" : "square.on.square")
+                            .font(.system(size: 13, weight: .medium))
+                            .contentTransition(.symbolEffect(.replace))
+                        Text(copied ? "Copied" : "Copy")
+                    }
+                    .font(theme.font(Theme.small, weight: .medium))
+                    .foregroundStyle(copied ? theme.online : theme.muted)
+                    .padding(.horizontal, 20)
+                    .frame(minWidth: 112, minHeight: 34)
+                    .background(Capsule().fill(theme.bg.opacity(0.6)))
+                    .overlay(Capsule().strokeBorder(theme.separator, lineWidth: 0.5))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(copied ? "Copied" : "Copy deposit address")
+                .accessibilityIdentifier("deposit-copy")
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 20)
+        }
+    }
+
+    /// TAO typed → dollars at the relay's quote. With no quote there is no dollar row at all.
+    private func converter(_ info: DepositInfo) -> some View {
+        let rao = (try? walletParseTao(amount: amount.replacingOccurrences(of: ",", with: "."))).flatMap { Int64($0) }
+        let rate = info.usd(rao: 1_000_000_000).flatMap { one in info.tao(usd: 10).map { "1 τ \(one) · $10 ≈ \($0)" } }
+        return SettingsGroup(header: "Amount", footer: rate ?? "TAO's price isn't available right now, so no dollar value is shown.") {
+            SettingsValueRow("TAO") {
+                TextField("0", text: $amount)
+                    .keyboardType(.decimalPad)
+                    .multilineTextAlignment(.trailing)
+                    .foregroundStyle(theme.text)
+                    .accessibilityLabel("Amount in TAO")
+                    .accessibilityIdentifier("deposit-amount")
+            }
+            if info.price != nil {
+                SettingsValueRow("In dollars", value: rao.flatMap(info.usd(rao:)) ?? "—")
+            }
+        }
+    }
+
+    static func qr(_ text: String) -> UIImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        guard let output = filter.outputImage,
+              let image = CIContext().createCGImage(output, from: output.extent) else { return nil }
+        return UIImage(cgImage: image)
+    }
+
+    private func load() async {
+        do {
+            guard let fresh = try await model.loadDeposits() else {
+                throw RelayError(status: 404, message: "deposits are not enabled")
+            }
+            // A deposit was just credited: the balance above is out of date.
+            let credited = { (i: DepositInfo?) in i?.deposits.filter { $0.status == .credited }.count ?? 0 }
+            if info != nil, credited(fresh) != credited(info) { await model.refreshAccount() }
+            if fresh != info { info = fresh }
+            error = nil
+        } catch {
+            // Leaving the page cancels the request: not a failure to show.
+            guard !Task.isCancelled else { return }
+            self.error = UserError.classify("load your deposits", error)
+        }
+    }
+
+    /// The Wallet page's link (`WalletPage.setPayable`), from here.
+    private func link() {
+        guard let phrase = model.walletPhrase, let me = model.user,
+              let address = try? walletAddress(phrase: phrase) else { return }
+        linking = true
+        Task {
+            do {
+                try await model.relay.linkWallet(address: address, proof: walletLinkProof(phrase: phrase, userId: me.id))
+                UserDefaults.standard.set(true, forKey: "walletPayable")
+                await load()
+            } catch {
+                self.error = UserError.classify("link your wallet", error)
+            }
+            linking = false
+        }
+    }
+
+    /// The Wallet page's unlink (`DELETE /me/wallet`), from here.
+    private func unlink() {
+        linking = true
+        Task {
+            do {
+                try await model.relay.unlinkWallet()
+                UserDefaults.standard.set(false, forKey: "walletPayable")
+                await load()
+            } catch {
+                self.error = UserError.classify("unlink your wallet", error)
+            }
+            linking = false
+        }
+    }
+
+    private func copy(_ address: String) {
+        UIPasteboard.general.string = address
+        Haptics.pick()
+        copiedAt = Date()
+        withAnimation(.snappy) { copied = true }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            withAnimation(.snappy) { copied = false }
         }
     }
 }

@@ -108,6 +108,7 @@ final class ErrorUILintTests: XCTestCase {
         ("wallet-error", "WalletViews.swift"),
         ("wallet-restore-error", "WalletViews.swift"),
         ("send-cheque-error", "WalletViews.swift"),
+        ("deposit-error", "WalletViews.swift"),
         ("toast-", "ErrorNote.swift"),
     ]
 

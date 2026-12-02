@@ -213,6 +213,7 @@ final class AppModel: ObservableObject {
     #if DEBUG || ARBOS_FIXTURE
     /// Fixture only: the signed-in user (D79 initials, `myUserId` for reactions).
     func setFixtureUser(_ who: AuthUser) { user = who }
+    func setFixtureCredits(_ c: Credits) { credits = c }
     #endif
     @Published private(set) var credits: Credits?
     /// A newer TestFlight build than the one running (continuous delivery, D85): the Home card
