@@ -90,8 +90,80 @@ pub struct Deposit {
     pub index: u32,
     /// The account the TAO left.
     pub from: String,
-    /// What moved, in rao.
+    /// What moved, in rao. For stake: what selling it into its pool in that block would have
+    /// paid, after the pool's fee.
     pub rao: u64,
+    /// Stake handed over instead of TAO: its subnet and the alpha, in rao.
+    pub stake: Option<(u16, u64)>,
+    /// Stake whose sale would move its pool's price too far: never credited from here.
+    pub thin: bool,
+}
+
+/// Selling one deposit's alpha may cost this share of its value in slippage, in parts per
+/// hundred. Above it the deposit is held for a person: the pool is too shallow for the amount.
+/// Per deposit only: many deposits on one subnet, sold together, slip more than each alone.
+const MAX_SLIPPAGE_PCT: u128 = 1;
+
+/// A `SubtensorModule` event that hands stake over, reduced to what a deposit needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stake {
+    /// `StakeAdded`: `alpha` arrived under `coldkey` at `hotkey` on `netuid`.
+    Added {
+        coldkey: [u8; 32],
+        hotkey: [u8; 32],
+        netuid: u16,
+        alpha: u64,
+    },
+    /// `StakeTransferred`: `from` handed `to` stake at `hotkey`, landing on `netuid`.
+    Transferred {
+        from: [u8; 32],
+        to: [u8; 32],
+        hotkey: [u8; 32],
+        netuid: u16,
+    },
+}
+
+/// Each stake transfer's position and alpha, given the stake events as (extrinsic, event).
+/// `StakeTransferred` carries a TAO figure at the spot price, not the alpha. The alpha is in the
+/// `StakeAdded` Subtensor emits for the receiving coldkey just before it, in the same extrinsic,
+/// whether the stake stayed on its subnet or crossed to another. Each `StakeAdded` answers one
+/// transfer, the nearest after it. A transfer with none is `None`: the runtime changed shape.
+fn stake_transfers(events: &[(Option<u32>, Stake)]) -> Vec<(usize, Option<u64>)> {
+    let mut used = HashSet::new();
+    let mut out = Vec::new();
+    for (i, (extrinsic, ev)) in events.iter().enumerate() {
+        let Stake::Transferred {
+            to, hotkey, netuid, ..
+        } = ev
+        else {
+            continue;
+        };
+        let added = (0..i).rev().find_map(|j| match events[j] {
+            (
+                x,
+                Stake::Added {
+                    coldkey,
+                    hotkey: h,
+                    netuid: n,
+                    alpha,
+                },
+            ) if x.is_some()
+                && x == *extrinsic
+                && (coldkey, h, n) == (*to, *hotkey, *netuid)
+                && !used.contains(&j) =>
+            {
+                Some((j, alpha))
+            }
+            _ => None,
+        });
+        out.push((i, added.map(|(j, alpha)| (used.insert(j), alpha).1)));
+    }
+    out
+}
+
+/// Is `slippage` more than [`MAX_SLIPPAGE_PCT`] of the sale's value before slippage?
+fn slips_too_far(paid: u64, slippage: u64) -> bool {
+    slippage as u128 * 100 > (paid as u128 + slippage as u128) * MAX_SLIPPAGE_PCT
 }
 
 /// The positions of the transfers that count, given each event's (extrinsic, pallet, name) in
@@ -169,11 +241,96 @@ impl Chain {
                         index: ev.index(),
                         from,
                         rao,
+                        stake: None,
+                        thin: false,
+                    },
+                ));
+            }
+        }
+        // Stake handed over: the alpha now, its worth in TAO when the payee is known.
+        let mut stake = Vec::new();
+        for ev in events
+            .iter()
+            .filter(|ev| ev.pallet_name() == "SubtensorModule")
+        {
+            let extrinsic = match ev.phase() {
+                Phase::ApplyExtrinsic(i) => Some(i),
+                _ => None,
+            };
+            let decoded = match ev.event_name() {
+                "StakeAdded" => {
+                    let (coldkey, hotkey, _tao, alpha, netuid, _fee) = ev
+                        .decode_fields_unchecked_as::<([u8; 32], [u8; 32], u64, u64, u16, u64)>()?;
+                    Stake::Added {
+                        coldkey,
+                        hotkey,
+                        netuid,
+                        alpha,
+                    }
+                }
+                "StakeTransferred" => {
+                    let (from, to, hotkey, _origin, netuid, _tao) = ev
+                        .decode_fields_unchecked_as::<([u8; 32], [u8; 32], [u8; 32], u16, u16, u64)>(
+                    )?;
+                    Stake::Transferred {
+                        from,
+                        to,
+                        hotkey,
+                        netuid,
+                    }
+                }
+                _ => continue,
+            };
+            stake.push((extrinsic, ev.index(), decoded));
+        }
+        let kinds: Vec<_> = stake.iter().map(|&(x, _, ev)| (x, ev)).collect();
+        for (i, alpha) in stake_transfers(&kinds) {
+            let (
+                _,
+                index,
+                Stake::Transferred {
+                    from, to, netuid, ..
+                },
+            ) = stake[i]
+            else {
+                unreachable!("stake_transfers answers for transfers only")
+            };
+            let alpha = alpha.ok_or_else(|| {
+                anyhow::anyhow!("a stake transfer with no StakeAdded beside it (event {index})")
+            })?;
+            if alpha > 0 {
+                out.push((
+                    to,
+                    Deposit {
+                        index,
+                        from: ss58(&from),
+                        rao: 0,
+                        stake: Some((netuid, alpha)),
+                        thin: false,
                     },
                 ));
             }
         }
         Ok((hash, out))
+    }
+
+    /// What selling `alpha` on `netuid` would pay in block `number`, as `(tao, slippage)` in
+    /// rao: Subtensor's own simulation (`SwapRuntimeApi`), against the pool as that block left
+    /// it. The reply is `SimSwapResult`, six `u64`s: TAO out first, TAO slippage fifth.
+    async fn sale(&self, number: u64, netuid: u16, alpha: u64) -> anyhow::Result<(u64, u64)> {
+        let at = self.0.at_block(number).await?;
+        let args = [&netuid.to_le_bytes()[..], &alpha.to_le_bytes()[..]].concat();
+        let reply = at
+            .runtime_apis()
+            .call_raw("SwapRuntimeApi_sim_swap_alpha_for_tao", Some(&args))
+            .await?;
+        anyhow::ensure!(
+            reply.len() == 48,
+            "a sale simulation of {} bytes",
+            reply.len()
+        );
+        let field = |i: usize| u64::from_le_bytes(reply[i * 8..i * 8 + 8].try_into().unwrap());
+        Ok((field(0), field(4)))
     }
 
     /// Block `number`'s hash and what it paid `treasury`. The caller keeps `number` at or below
@@ -186,8 +343,18 @@ impl Chain {
         let treasury = crate::wallets::public_key(treasury)
             .ok_or_else(|| anyhow::anyhow!("not a Bittensor address"))?;
         let (hash, payments) = self.payments(number).await?;
-        let paid = payments.into_iter().filter(|(to, _)| *to == treasury);
-        Ok((hash, paid.map(|(_, deposit)| deposit).collect()))
+        let mut paid = Vec::new();
+        for (_, mut deposit) in payments.into_iter().filter(|(to, _)| *to == treasury) {
+            if let Some((netuid, alpha)) = deposit.stake {
+                let (tao, slippage) = self.sale(number, netuid, alpha).await?;
+                anyhow::ensure!(tao <= i64::MAX as u64, "a stake sale of {tao} rao");
+                deposit.rao = tao;
+                // Stake a sale would pay nothing for is held too: a person looks at it.
+                deposit.thin = tao == 0 || slips_too_far(tao, slippage);
+            }
+            paid.push(deposit);
+        }
+        Ok((hash, paid))
     }
 }
 
@@ -212,6 +379,74 @@ mod tests {
         assert!(transfers_that_count(&[transfer(None)]).is_empty());
     }
 
+    #[test]
+    fn a_stake_transfer_takes_its_alpha_from_the_stake_added_beside_it() {
+        let (a, t, h) = ([1; 32], [2; 32], [3; 32]);
+        let added = |coldkey, alpha| Stake::Added {
+            coldkey,
+            hotkey: h,
+            netuid: 64,
+            alpha,
+        };
+        let moved = Stake::Transferred {
+            from: a,
+            to: t,
+            hotkey: h,
+            netuid: 64,
+        };
+        // Two transfers in one batch: each takes its own, in order.
+        let batch = [
+            (Some(1), added(t, 5)),
+            (Some(1), moved),
+            (Some(1), added(t, 7)),
+            (Some(1), moved),
+        ];
+        assert_eq!(stake_transfers(&batch), [(1, Some(5)), (3, Some(7))]);
+        // Stake added for someone else, in another extrinsic, or after the transfer is not it.
+        for stray in [
+            [(Some(1), added(a, 5)), (Some(1), moved)],
+            [(Some(2), added(t, 5)), (Some(1), moved)],
+            [(Some(1), moved), (Some(1), added(t, 5))],
+            [(None, added(t, 5)), (None, moved)],
+        ] {
+            assert_eq!(stake_transfers(&stray).last().unwrap().1, None);
+        }
+    }
+
+    #[test]
+    fn slippage_past_one_percent_of_the_sale_is_too_far() {
+        assert!(!slips_too_far(99, 1));
+        assert!(slips_too_far(98, 1));
+        assert!(!slips_too_far(1_000_000_000, 0));
+        assert!(!slips_too_far(u64::MAX, u64::MAX / 100));
+    }
+
+    /// Live, on an archive node: root stake sells at par, a large sale slips too far, and a
+    /// stake transfer that happened decodes with its alpha and its worth.
+    #[tokio::test]
+    #[ignore = "needs the network"]
+    async fn live_stake_sales_simulate_and_transfers_decode() {
+        let url = std::env::var("ARBOS_CHAIN_RPC").expect("ARBOS_CHAIN_RPC");
+        let chain = Chain::connect(&url, reqwest::Client::new()).await.unwrap();
+        let head = chain.finalized().await.unwrap();
+        assert_eq!(
+            chain.sale(head, 0, 1_000_000_000).await.unwrap(),
+            (1_000_000_000, 0)
+        );
+        let (small, slip_small) = chain.sale(head, 64, 1_000_000_000).await.unwrap();
+        let (large, slip_large) = chain.sale(head, 64, 1_000_000_000_000_000).await.unwrap();
+        println!("subnet 64: 1 alpha pays {small} rao; 1M alpha pays {large} rao");
+        assert!(small > 0 && !slips_too_far(small, slip_small));
+        assert!(slips_too_far(large, slip_large));
+        // A stake transfer that happened: 201.723987 alpha on subnet 62, in block 9,632,228.
+        let (_, paid) = chain.payments(9_632_228).await.unwrap();
+        let (to, d) = paid.iter().find(|(_, d)| d.stake.is_some()).unwrap();
+        assert_eq!(d.stake, Some((62, 201_723_987_000)));
+        let (_, mine) = chain.deposits(9_632_228, &ss58(to)).await.unwrap();
+        let mine = mine.iter().find(|m| m.index == d.index).unwrap();
+        assert_eq!((mine.rao, mine.thin), (1_338_286_665, false));
+    }
+
     /// Live: recent finalized Finney blocks decode, and hold TAO transfers.
     /// `ARBOS_CHAIN_RPC=https://archive.sub.latent.to cargo test -p arbos-relay live_ -- --ignored --nocapture`
     #[tokio::test]
@@ -223,6 +458,9 @@ mod tests {
         let mut tao = 0;
         for n in (head - 40..=head).rev() {
             for (to, d) in chain.payments(n).await.unwrap().1 {
+                if d.stake.is_some() {
+                    continue;
+                }
                 tao += 1;
                 // And through the public door, as that payee's treasury.
                 let (_, mine) = chain.deposits(n, &ss58(&to)).await.unwrap();

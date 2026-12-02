@@ -1,7 +1,7 @@
-//! Paying for credits with TAO: a transfer to the treasury becomes a ledger row.
+//! Paying for credits with TAO or stake: a transfer to the treasury becomes a ledger row.
 //!
-//! The relay holds no key. It watches finalized blocks for TAO arriving at one address
-//! (`ARBOS_DEPOSIT_ADDRESS`, a cold wallet) and credits whoever proved they hold the address it
+//! The relay holds no key. It watches finalized blocks for TAO or stake arriving at one
+//! address (`ARBOS_DEPOSIT_ADDRESS`, a cold wallet) and credits whoever proved they hold the address it
 //! came from (`PUT /me/wallet`, `wallets.rs`):
 //!
 //!   1. each finalized block is read once, in order, from a saved cursor; what it paid the
@@ -13,8 +13,13 @@
 //! A deposit from an address nobody has linked waits, and is credited when its holder links it.
 //! Two users who both proved the same address: the one who linked it first is paid.
 //!
-//! Only TAO counts. Stake (alpha) handed to the treasury is not a deposit, and neither is a
-//! transfer made inside a stake move or outside an extrinsic (`chain.rs`). A sender that cannot
+//! Stake (alpha) on any subnet counts too, handed over with `transfer_stake`. It is worth what
+//! selling it into its subnet's pool would have paid in the block it arrived, after slippage
+//! and the pool's fee, by the chain's own simulation; that TAO figure is the deposit's `rao`
+//! and meets the same limits. A stake deposit whose sale would slip more than 1% is held like
+//! one above the cap: the pool is too shallow for it. Nothing here sells: the treasury holds
+//! the alpha, and its price can move before anyone does. A TAO transfer made inside a stake
+//! move or outside an extrinsic is not a deposit (`chain.rs`). A sender that cannot
 //! sign a link proof is never credited from here: an exchange's wallet, a multisig, a pure
 //! proxy, a key that is not sr25519. Those are paid by hand, with the admin grant.
 //!
@@ -52,6 +57,7 @@ CREATE TABLE IF NOT EXISTS chain_deposits (
   block_hash TEXT NOT NULL, event_index INTEGER NOT NULL, block INTEGER NOT NULL,
   from_address TEXT NOT NULL, rao INTEGER NOT NULL, held INTEGER NOT NULL DEFAULT 0,
   seen_at INTEGER NOT NULL, user_id TEXT, usd REAL, tao_usd REAL, credited_at INTEGER,
+  netuid INTEGER, alpha INTEGER,
   PRIMARY KEY (block_hash, event_index)
 );
 CREATE INDEX IF NOT EXISTS chain_deposits_pending ON chain_deposits(from_address) WHERE credited_at IS NULL;
@@ -86,7 +92,7 @@ impl crate::db::Db {
     }
 
     /// One finalized block, read: its deposits stored and the cursor moved, together. A deposit
-    /// above `max_rao` is stored held, and stays held.
+    /// above `max_rao`, or stake too thin to sell, is stored held, and stays held.
     fn record_block(
         &self,
         number: u64,
@@ -100,8 +106,8 @@ impl crate::db::Db {
             for d in deposits {
                 tx.execute(
                     "INSERT OR IGNORE INTO chain_deposits
-                       (block_hash, event_index, block, from_address, rao, held, seen_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5 > ?6, ?7)",
+                       (block_hash, event_index, block, from_address, rao, held, seen_at, netuid, alpha)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5 > ?6 OR ?8, ?7, ?9, ?10)",
                     params![
                         hash,
                         d.index,
@@ -109,7 +115,10 @@ impl crate::db::Db {
                         d.from,
                         d.rao as i64,
                         max_rao,
-                        now_ms()
+                        now_ms(),
+                        d.thin,
+                        d.stake.map(|s| s.0),
+                        d.stake.map(|s| s.1 as i64)
                     ],
                 )?;
             }
@@ -149,17 +158,21 @@ impl crate::db::Db {
                 [now_ms() - 24 * 60 * 60 * 1000],
                 |r| r.get(0),
             )?;
-            let due: Vec<(String, i64, i64, String)> = tx
+            type Due = (String, i64, i64, String, Option<(i64, i64)>);
+            let due: Vec<Due> = tx
                 .prepare(&format!(
-                    "SELECT d.block_hash, d.event_index, d.rao, {PAYEE}
+                    "SELECT d.block_hash, d.event_index, d.rao, {PAYEE}, d.netuid, d.alpha
                      FROM chain_deposits d
                      WHERE d.credited_at IS NULL AND NOT d.held AND {PAYEE} IS NOT NULL
                      ORDER BY d.block, d.event_index"
                 ))?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .query_map([], |r| {
+                    let stake = r.get::<_, Option<i64>>(4)?.zip(r.get(5)?);
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, stake))
+                })?
                 .collect::<rusqlite::Result<_>>()?;
             let mut credited = 0;
-            for (hash, index, rao, user) in &due {
+            for (hash, index, rao, user, stake) in &due {
                 if day.saturating_add(*rao) > daily_max_rao {
                     continue;
                 }
@@ -171,7 +184,13 @@ impl crate::db::Db {
                     params![hash, index, user, usd, tao_usd, now_ms()],
                 )?;
                 if marked == 1 {
-                    let note = format!("{tao} TAO at ${tao_usd}");
+                    let note = match stake {
+                        Some((netuid, alpha)) => format!(
+                            "{} alpha on subnet {netuid}, worth {tao} TAO at ${tao_usd}",
+                            *alpha as f64 / 1e9
+                        ),
+                        None => format!("{tao} TAO at ${tao_usd}"),
+                    };
                     tx.execute(
                         "INSERT INTO credit_ledger(user_id, at, kind, usd, ref, note, actor)
                          VALUES (?1, ?2, 'deposit', ?3, ?4, ?5, 'chain')",
@@ -191,7 +210,7 @@ impl crate::db::Db {
     fn deposits_of(&self, user_id: &str, linked: Option<&str>) -> anyhow::Result<Vec<Value>> {
         self.with(|c| {
             c.prepare(
-                "SELECT block, rao, usd, credited_at, credited_at IS NULL AND held
+                "SELECT block, rao, usd, credited_at, credited_at IS NULL AND held, netuid, alpha
                  FROM chain_deposits
                  WHERE user_id = ?1 OR (credited_at IS NULL AND from_address = ?2)
                  ORDER BY block DESC, event_index DESC LIMIT 50",
@@ -201,6 +220,7 @@ impl crate::db::Db {
                     "block": r.get::<_, i64>(0)?, "rao": r.get::<_, i64>(1)?,
                     "usd": r.get::<_, Option<f64>>(2)?, "credited_at": r.get::<_, Option<i64>>(3)?,
                     "held": r.get::<_, bool>(4)?,
+                    "netuid": r.get::<_, Option<i64>>(5)?, "alpha": r.get::<_, Option<i64>>(6)?,
                 }))
             })?
             .collect()
@@ -254,8 +274,8 @@ async fn read_blocks(state: &AppState, chain: &Chain, treasury: &str) -> anyhow:
     for number in next..=head.min(next.saturating_add(BLOCKS_PER_TICK)) {
         let (hash, deposits) = chain.deposits(number, treasury).await?;
         for d in &deposits {
-            tracing::info!(block = number, from = %d.from, rao = d.rao, "deposit seen");
-            if d.rao as i64 > max_rao {
+            tracing::info!(block = number, from = %d.from, rao = d.rao, stake = ?d.stake, "deposit seen");
+            if d.thin || d.rao as i64 > max_rao {
                 tracing::warn!(block = number, from = %d.from, rao = d.rao, "deposit held for review");
             }
         }
@@ -362,6 +382,8 @@ mod tests {
             index,
             from: ALICE.to_owned(),
             rao,
+            stake: None,
+            thin: false,
         }
     }
 
@@ -459,6 +481,41 @@ mod tests {
             (&mine[1]["held"], &mine[1]["usd"]),
             (&json!(true), &Value::Null)
         );
+    }
+
+    #[test]
+    fn stake_is_credited_at_what_its_sale_would_pay_and_thin_stake_is_held() {
+        let state = test_state(AuthMode::Github);
+        let db = &state.db;
+        db.set_wallet("gh_1", Some(ALICE)).unwrap();
+        let stake = |index, thin| Deposit {
+            stake: Some((64, 40_000_000_000)),
+            thin,
+            ..deposit(index, 2_000_000_000)
+        };
+        db.record_block(10, "0xaa", &[stake(1, false), stake(2, true)], MAX)
+            .unwrap();
+        assert_eq!(db.credit_deposits(200.0, DAY).unwrap(), (1, 0));
+        assert_eq!(balance(&state, "gh_1"), 2.0 * 200.0);
+        let mine = db.deposits_of("gh_1", Some(ALICE)).unwrap();
+        assert_eq!(
+            (&mine[0]["held"], &mine[0]["usd"], &mine[0]["netuid"]),
+            (&json!(true), &Value::Null, &json!(64))
+        );
+        assert_eq!(
+            (&mine[1]["held"], &mine[1]["usd"], &mine[1]["alpha"]),
+            (&json!(false), &json!(400.0), &json!(40_000_000_000i64))
+        );
+        let note: String = db
+            .with(|c| {
+                c.query_row(
+                    "SELECT note FROM credit_ledger WHERE kind = 'deposit'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(note, "40 alpha on subnet 64, worth 2 TAO at $200");
     }
 
     #[test]
