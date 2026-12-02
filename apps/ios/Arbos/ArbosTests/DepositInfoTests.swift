@@ -57,6 +57,43 @@ final class DepositInfoTests: XCTestCase {
         XCTAssertFalse(try info().shouldPoll(copiedAt: now.addingTimeInterval(-180), now: now))
     }
 
+    func testAStakeDepositSaysItsAlphaAndSubnetAndAnOlderRelaysReplyStillDecodes() throws {
+        let i = try info(#"""
+        [{"block":4,"rao":2340000000,"usd":721.94,"credited_at":1,"held":false,"netuid":64,"alpha":40000000000},
+         {"block":3,"rao":30000000,"usd":null,"credited_at":null,"held":false,"netuid":null,"alpha":null},
+         {"block":2,"rao":1500000000,"usd":null,"credited_at":null,"held":true}]
+        """#)
+        XCTAssertEqual(i.deposits.map(\.sent), ["40 α · Subnet 64", "0.03 τ", "1.5 τ"])
+        XCTAssertEqual(DepositInfo.amount(rao: 1_500_000_000), "1.5")
+    }
+
+    func testAnAssetNamesWhatToSendAndASubnetIsFoundByNameOrNumber() throws {
+        let chutes = try JSONDecoder().decode(DepositSubnet.self, from: Data(#"{"netuid":64,"name":"Chutes","price_tao":0.0585}"#.utf8))
+        XCTAssertEqual(DepositAsset.tao.send("1.5"), "Send 1.5 τ")
+        XCTAssertEqual(DepositAsset.alpha(chutes).send("40"), "Send 40 α on subnet 64")
+        XCTAssertEqual([DepositAsset.tao.symbol, DepositAsset.alpha(chutes).symbol], ["τ", "α"])
+        for found in ["", "chu", "CHUTES", "64", "sn64", "subnet 64"] { XCTAssertTrue(chutes.matches(found), found) }
+        for missed in ["targon", "65", "sn4x"] { XCTAssertFalse(chutes.matches(missed), missed) }
+    }
+
+    func testAQuoteDecodesWithOrWithoutAPrice() throws {
+        let decode = { (json: String) in try JSONDecoder().decode(DepositQuote.self, from: Data(json.utf8)) }
+        XCTAssertEqual(try decode(#"{"tao":2.34,"usd":721.94,"held":false}"#), DepositQuote(tao: 2.34, usd: 721.94, held: false))
+        XCTAssertEqual(try decode(#"{"tao":30,"usd":null,"held":true}"#), DepositQuote(tao: 30, usd: nil, held: true))
+    }
+
+    func testTheKeypadTypesAnAmountARaoCanHold() {
+        let typed = { (keys: String) in keys.reduce("") { DepositKeypad.press(String($1), on: $0) } }
+        XCTAssertEqual(typed("1.5"), "1.5")
+        XCTAssertEqual(typed(".5"), "0.5")
+        XCTAssertEqual(typed("007"), "7")
+        XCTAssertEqual(typed("1..2.3"), "1.23")
+        XCTAssertEqual(typed("12⌫⌫⌫"), "")
+        // Nine decimals and no more: a tenth digit would be less than a rao.
+        XCTAssertEqual(typed("0.1234567891"), "0.123456789")
+        XCTAssertEqual(typed("1234567890123"), "123456789012")
+    }
+
     func testUnlinkingAsksFirstAndSaysWhatStops() {
         let spec = DepositPage.unlinkConfirm
         XCTAssertEqual(spec.buttons, ["Unlink", "Cancel"])

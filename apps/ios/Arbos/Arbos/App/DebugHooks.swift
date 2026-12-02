@@ -174,6 +174,12 @@ enum DebugHooks {
     /// `white | dark | busy`: every fixture picture is a full-screen portrait of that kind, so
     /// the viewer's controls sit on the picture ([feedback image-viewer-close-button-2026-10-29]).
     static var fixturePicture: String? { value("ARBOS_FIXTURE_PICTURE") }
+    /// With `ARBOS_SETTINGS_PAGE=deposit`: the state Add credits lands in — `tao` (an amount
+    /// typed), `alpha` (a subnet picked and an amount), `pick` (the Pay with sheet), `wallet` (the wallet and deposits page), `send` (the
+    /// send sheet, waiting), `arrived` (a deposit seen) or `credited` (and credited).
+    static var deposit: String? { value("ARBOS_DEPOSIT") }
+    /// `ARBOS_DEPOSIT_WAVE=<0…1>`: hold the wave from Continue at that progress (a shot of it).
+    static var depositWave: Double? { value("ARBOS_DEPOSIT_WAVE").flatMap(Double.init) }
     /// With a Settings page open: scroll to the card with this id (e.g. `people` on a Secret page).
     static var settingsScroll: String? { value("ARBOS_SETTINGS_SCROLL") }
     /// `ARBOS_RIG_AGENT_PICKED=<name>,<name>`: a Secrets form's agent picker starts with these

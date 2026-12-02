@@ -49,8 +49,16 @@ extension AppModel {
             .init(block: 7_204_118, rao: 30_000_000, usd: nil, creditedAt: nil, held: false),
             .init(block: 7_203_871, rao: 50_000_000, usd: 15.43, creditedAt: 1, held: false),
             .init(block: 7_198_402, rao: 25_000_000_000, usd: nil, creditedAt: nil, held: true),
+            .init(block: 7_190_010, rao: 2_340_000_000, usd: 721.94, creditedAt: 1, held: false, netuid: 64, alpha: 40_000_000_000),
         ],
         taoUsd: 308.52)
+
+    static let fixtureDepositSubnets: [DepositSubnet] = [
+        .init(netuid: 64, name: "Chutes", priceTao: 0.0585),
+        .init(netuid: 51, name: "Celium", priceTao: 0.1116),
+        .init(netuid: 4, name: "Targon", priceTao: 0.0312),
+        .init(netuid: 62, name: "Ridges", priceTao: 0.0066),
+    ]
 
     /// Three servers for the home list's Servers segment (D88 servers otherwise come from the
     /// relay only). No Matrix rows: the preview falls back to the server's own line.

@@ -10,6 +10,14 @@
       }
     },
     {
+      "identity" : "libraries.dev",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Jakubantalik/Libraries.dev",
+      "state" : {
+        "revision" : "c9cc4e844badfb90c5998ec246f2919240d80131"
+      }
+    },
+    {
       "identity" : "livekit-uniffi-xcframework",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/livekit/livekit-uniffi-xcframework.git",
