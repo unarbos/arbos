@@ -91,7 +91,7 @@ struct WalletPage: View {
         Task {
             do {
                 if on {
-                    try await model.relay.linkWallet(address: address, proof: walletLinkProof(phrase: phrase, userId: me.id))
+                    try await model.relay.linkWallet(address: address, proof: walletLinkProof(phrase: phrase, userId: me.id), visible: true)
                 } else {
                     try await model.relay.unlinkWallet()
                 }
@@ -119,44 +119,53 @@ struct WalletPage: View {
 
 // MARK: Settings → Credits → Add credits
 
-/// Pay for credits with TAO (`crates/arbos-relay/src/deposits.rs`): where to send it, and what
-/// became of each deposit. The relay credits whoever linked the wallet a deposit came from.
-/// Nothing here sends TAO: the app moves none while `Wallet.chequesEnabled` is off.
+/// Pay for credits with TAO or a subnet's stake (`crates/arbos-relay/src/deposits.rs`): what to
+/// pay with, how much, what it buys, then where to send it. Credits are added once the network
+/// has finalized the deposit, to whoever linked the wallet it came from.
+/// Nothing here sends anything: the app moves none while `Wallet.chequesEnabled` is off.
 struct DepositPage: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.theme) private var theme
     /// What the Credits page already loaded; nil loads here.
     @State var info: DepositInfo?
-    @State private var qr: UIImage?
+    @State private var subnets: [DepositSubnet] = []
+    @State private var asset: DepositAsset = .tao
     @State private var amount = ""
-    @State private var copied = false
-    @State private var copiedAt: Date?
+    @State private var quote: DepositQuote?
+    @State private var picking = false
+    /// The send sheet: open since when, and how many deposits there were then.
+    @State private var sendingSince: Date?
+    @State private var depositsBefore = 0
+    /// Rig (`ARBOS_DEPOSIT=credited`): the send sheet shows a credited deposit.
+    @State private var rigCredited = false
     @State private var linking = false
     @State private var confirmUnlink = false
     @State private var error: UserError?
     @State private var errorDetailsOpen = false
+    @FocusState private var typing: Bool
 
     static let unlinkConfirm = ConfirmSpec(
         title: "Unlink this wallet?",
-        message: "Deposits sent from it will no longer be credited to you, and people you chat with will no longer see its address.",
+        message: "Deposits sent from it will no longer be credited to you.",
         action: "Unlink")
+
+    /// The amount typed, in 1e-9 of the asset; nil until it is a positive number.
+    private var units: Int64? {
+        (try? walletParseTao(amount: amount.replacingOccurrences(of: ",", with: "."))).flatMap { Int64($0) }.flatMap { $0 > 0 ? $0 : nil }
+    }
 
     var body: some View {
         SettingsPage(title: "Add credits") {
             if let error {
                 ErrorNote(id: "deposit-error", error: error, detailsOpen: $errorDetailsOpen, onTryAgain: { Task { await load() } })
             }
-            SettingsGroup {
-                SettingsValueRow("Balance", value: model.credits.map { DepositInfo.dollars($0.balanceUsd) } ?? "Not available yet")
-            }
             if let info {
+                entry(info)
                 wallet(info)
-                address(info)
-                converter(info)
                 if !info.deposits.isEmpty {
-                    SettingsGroup(header: "Deposits") {
+                    SettingsGroup(header: "Recent") {
                         ForEach(Array(info.deposits.enumerated()), id: \.offset) { _, deposit in
-                            PaneRow(title: deposit.tao, subtitle: deposit.status.rawValue, value: deposit.usd.map(DepositInfo.dollars))
+                            PaneRow(title: deposit.sent, subtitle: deposit.status.rawValue, value: deposit.usd.map(DepositInfo.dollars))
                                 .accessibilityElement(children: .combine)
                         }
                     }
@@ -165,17 +174,39 @@ struct DepositPage: View {
                     .id("deposits")
                 }
             } else if error == nil {
-                SettingsGroup { SettingsValueRow("Deposit address", value: "Loading…") }
+                ProgressView().frame(maxWidth: .infinity).padding(.top, 80)
             }
         }
         .scrollDismissesKeyboard(.interactively)
         .confirm(Self.unlinkConfirm, isPresented: $confirmUnlink, perform: unlink)
-        .task(id: info?.address) { qr = info.flatMap { Self.qr($0.address) } }
-        // The poll: restarted when the address is copied or a deposit starts or stops waiting,
+        .sheet(isPresented: $picking) {
+            DepositAssetSheet(subnets: subnets, asset: $asset).environment(\.theme, theme)
+        }
+        .sheet(isPresented: Binding(get: { sendingSince != nil }, set: { if !$0 { sendingSince = nil } })) {
+            if let info {
+                DepositSendSheet(info: info, asset: asset, amount: units.map(DepositInfo.amount(rao:)) ?? "0", worth: worth(info),
+                                 arrived: rigCredited ? info.deposits.first { $0.status == .credited }
+                                     : info.deposits.count > depositsBefore ? info.deposits.first : nil)
+                    .environment(\.theme, theme)
+            }
+        }
+        .task {
+            subnets = (try? await model.loadDepositSubnets()) ?? []
+            rig()
+        }
+        // The quote for stake: asked for once the typing pauses, dropped when the amount changes.
+        .task(id: [asset.name, amount]) {
+            quote = nil
+            guard case .alpha(let subnet) = asset, let units else { return }
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            quote = try? await model.depositQuote(subnet, alpha: units)
+        }
+        // The poll: restarted when the send sheet opens or a deposit starts or stops waiting,
         // and cancelled by SwiftUI the moment the page leaves the screen.
-        .task(id: [copiedAt?.timeIntervalSince1970 ?? 0, info?.deposits.contains { $0.status == .waiting } == true ? 1 : 0]) {
+        .task(id: [sendingSince?.timeIntervalSince1970 ?? 0, info?.deposits.contains { $0.status == .waiting } == true ? 1 : 0]) {
             if info == nil { await load() }
-            while info?.shouldPoll(copiedAt: copiedAt, now: Date()) == true {
+            while info?.shouldPoll(copiedAt: sendingSince, now: Date()) == true {
                 try? await Task.sleep(for: .seconds(DepositInfo.pollSeconds))
                 guard !Task.isCancelled else { return }
                 await load()
@@ -183,85 +214,142 @@ struct DepositPage: View {
         }
     }
 
+    /// Rig: land in the state `ARBOS_DEPOSIT` names (a shot of each step).
+    private func rig() {
+        guard let state = DebugHooks.deposit else { return }
+        if state == "tao" { amount = "1.5" }
+        if ["alpha", "send", "arrived"].contains(state), let subnet = subnets.first {
+            asset = .alpha(subnet)
+            amount = "40"
+        }
+        if state == "pick" { picking = true }
+        if ["send", "arrived", "credited"].contains(state) {
+            depositsBefore = state == "send" ? .max : 0
+            rigCredited = state == "credited"
+            sendingSince = Date()
+        }
+    }
+
+    /// "≈ $9.26 in credits" for what is typed; before that, the rate. Never a guess: with no
+    /// price it says so.
+    private func worth(_ info: DepositInfo) -> String {
+        switch asset {
+        case .tao:
+            if let units, let usd = info.usd(rao: units) { return "\(usd) in credits" }
+            return info.usd(rao: 1_000_000_000).map { "1 τ \($0)" } ?? "TAO's price isn't available right now"
+        case .alpha(let subnet):
+            if units != nil, let usd = quote?.usd { return "≈ \(DepositInfo.dollars(usd)) in credits" }
+            return String(format: "1 α ≈ %.4f τ", subnet.priceTao)
+        }
+    }
+
+    /// What to pay with, the amount, what it buys, and the way on. No card: the number is the page.
+    private func entry(_ info: DepositInfo) -> some View {
+        VStack(spacing: 0) {
+            Button { typing = false; picking = true } label: {
+                HStack(spacing: 6) {
+                    Text(asset.name)
+                    if case .alpha(let subnet) = asset {
+                        Text("SN\(subnet.netuid)").foregroundStyle(theme.muted)
+                    }
+                    Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold)).foregroundStyle(theme.muted)
+                }
+                .font(theme.font(Theme.small, weight: .medium))
+                .foregroundStyle(theme.text)
+                .padding(.horizontal, 16)
+                .frame(height: 36)
+                .background(Capsule().fill(theme.card))
+                .overlay(Capsule().strokeBorder(theme.separator, lineWidth: 0.5))
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Pay with \(asset.name)")
+            .accessibilityIdentifier("deposit-asset")
+
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                TextField("0", text: $amount)
+                    .keyboardType(.decimalPad)
+                    .focused($typing)
+                    .multilineTextAlignment(.center)
+                    .fixedSize()
+                    .foregroundStyle(theme.text)
+                    .accessibilityLabel("Amount in \(asset == .tao ? "TAO" : "alpha")")
+                    .accessibilityIdentifier("deposit-amount")
+                // The unit, half the number's size, as a currency sign sits by a price.
+                Text(asset.symbol)
+                    .font(.system(size: amount.count > 7 ? 22 : 30, weight: .medium, design: .rounded))
+                    .foregroundStyle(theme.muted)
+            }
+            // Twelve characters fit at the smaller size on the narrowest iPhone.
+            .font(.system(size: amount.count > 7 ? 40 : 60, weight: .semibold, design: .rounded))
+            .onChange(of: amount) { _, typed in if typed.count > 12 { amount = String(typed.prefix(12)) } }
+            .frame(maxWidth: .infinity, minHeight: 76)
+            .contentShape(Rectangle())
+            .onTapGesture { typing = true }
+            .padding(.top, 28)
+
+            Text(worth(info))
+                .font(theme.font(Theme.body))
+                .foregroundStyle(theme.muted)
+                .contentTransition(.numericText())
+                .animation(.snappy, value: worth(info))
+                .padding(.top, 6)
+                .accessibilityIdentifier("deposit-worth")
+
+            if quote?.held == true {
+                Text("A deposit this large is reviewed by a person before credits are added.")
+                    .font(theme.font(Theme.tiny))
+                    .foregroundStyle(theme.muted)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 10)
+            }
+
+            let ready = units != nil && info.linked != nil
+            Button {
+                typing = false
+                depositsBefore = info.deposits.count
+                sendingSince = Date()
+            } label: {
+                Text("Continue")
+                    .font(theme.font(Theme.body, weight: .semibold))
+                    .foregroundStyle(ready ? theme.bg : theme.muted)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    .background(Capsule().fill(ready ? theme.text : theme.card))
+                    .contentShape(Capsule())
+                    .animation(.snappy, value: ready)
+            }
+            .buttonStyle(.plain)
+            .disabled(!ready)
+            .padding(.top, 28)
+            .accessibilityIdentifier("deposit-continue")
+
+            if info.linked == nil {
+                Text("Link a wallet below to continue.")
+                    .font(theme.font(Theme.tiny))
+                    .foregroundStyle(theme.muted)
+                    .padding(.top, 10)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 8)
+    }
+
     @ViewBuilder private func wallet(_ info: DepositInfo) -> some View {
         let exchange = "A deposit sent from an exchange can't be credited automatically."
         if let linked = info.linked {
-            SettingsGroup(footer: "Send from this wallet and the deposit is credited to you. \(exchange) People you have a direct chat with can see this address.") {
+            SettingsGroup(footer: "Send from this wallet and the deposit is credited to you. \(exchange)") {
                 SettingsValueRow("Linked wallet", value: WalletPage.short(linked))
                 SettingsActionRow(title: linking ? "Unlinking…" : "Unlink wallet", destructive: true, disabled: linking) { confirmUnlink = true }
                     .accessibilityIdentifier("deposit-unlink")
             }
         } else {
-            SettingsGroup(footer: "A deposit is credited to whoever linked the wallet it was sent from, so link yours before you send. \(exchange) People you have a direct chat with can see a linked address.") {
+            SettingsGroup(footer: "A deposit is credited to whoever linked the wallet it was sent from, so link yours before you send. \(exchange)") {
                 if model.walletPhrase != nil {
                     SettingsActionRow(title: linking ? "Linking…" : "Link my Arbos wallet", disabled: linking, action: link)
                         .accessibilityIdentifier("deposit-link")
                 } else {
                     SettingsActionRow(title: "Enter recovery phrase") { model.walletPrompt = .restore }
                 }
-            }
-        }
-    }
-
-    private func address(_ info: DepositInfo) -> some View {
-        SettingsGroup(header: "Send TAO to", footer: "Send only TAO on Bittensor to this address. Credits are added at TAO's price when the deposit arrives.") {
-            VStack(spacing: 16) {
-                if let qr {
-                    // Black on white with its quiet zone, in either theme: what a scanner needs.
-                    Image(uiImage: qr).interpolation(.none).resizable().scaledToFit()
-                        .frame(width: 176, height: 176)
-                        .padding(12)
-                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white))
-                        .accessibilityLabel("QR code of the deposit address")
-                }
-                // The whole address, never shortened: this is where the money goes. Two even
-                // lines: left to wrap, the text system hyphenates it, and an address has no hyphen.
-                Text("\(info.address.prefix(info.address.count / 2))\n\(info.address.dropFirst(info.address.count / 2))")
-                    .font(.system(.footnote, design: .monospaced)).foregroundStyle(theme.text)
-                    .multilineTextAlignment(.center)
-                    .accessibilityLabel("Deposit address")
-                    .accessibilityValue(info.address)
-                    .accessibilityIdentifier("deposit-address")
-                Button { copy(info.address) } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: copied ? "checkmark" : "square.on.square")
-                            .font(.system(size: 13, weight: .medium))
-                            .contentTransition(.symbolEffect(.replace))
-                        Text(copied ? "Copied" : "Copy")
-                    }
-                    .font(theme.font(Theme.small, weight: .medium))
-                    .foregroundStyle(copied ? theme.online : theme.muted)
-                    .padding(.horizontal, 20)
-                    .frame(minWidth: 112, minHeight: 34)
-                    .background(Capsule().fill(theme.bg.opacity(0.6)))
-                    .overlay(Capsule().strokeBorder(theme.separator, lineWidth: 0.5))
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(copied ? "Copied" : "Copy deposit address")
-                .accessibilityIdentifier("deposit-copy")
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 20)
-        }
-    }
-
-    /// TAO typed → dollars at the relay's quote. With no quote there is no dollar row at all.
-    private func converter(_ info: DepositInfo) -> some View {
-        let rao = (try? walletParseTao(amount: amount.replacingOccurrences(of: ",", with: "."))).flatMap { Int64($0) }
-        let rate = info.usd(rao: 1_000_000_000).flatMap { one in info.tao(usd: 10).map { "1 τ \(one) · $10 ≈ \($0)" } }
-        return SettingsGroup(header: "Amount", footer: rate ?? "TAO's price isn't available right now, so no dollar value is shown.") {
-            SettingsValueRow("TAO") {
-                TextField("0", text: $amount)
-                    .keyboardType(.decimalPad)
-                    .multilineTextAlignment(.trailing)
-                    .foregroundStyle(theme.text)
-                    .accessibilityLabel("Amount in TAO")
-                    .accessibilityIdentifier("deposit-amount")
-            }
-            if info.price != nil {
-                SettingsValueRow("In dollars", value: rao.flatMap(info.usd(rao:)) ?? "—")
             }
         }
     }
@@ -279,7 +367,7 @@ struct DepositPage: View {
             guard let fresh = try await model.loadDeposits() else {
                 throw RelayError(status: 404, message: "deposits are not enabled")
             }
-            // A deposit was just credited: the balance above is out of date.
+            // A deposit was just credited: the balance is out of date.
             let credited = { (i: DepositInfo?) in i?.deposits.filter { $0.status == .credited }.count ?? 0 }
             if info != nil, credited(fresh) != credited(info) { await model.refreshAccount() }
             if fresh != info { info = fresh }
@@ -322,11 +410,206 @@ struct DepositPage: View {
             linking = false
         }
     }
+}
 
-    private func copy(_ address: String) {
-        UIPasteboard.general.string = address
+/// A round badge for an asset row: τ, or the subnet's number.
+private struct DepositBadge: View {
+    @Environment(\.theme) private var theme
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: text.count > 2 ? 12 : 15, weight: .semibold, design: .rounded))
+            .foregroundStyle(theme.text)
+            .frame(width: 36, height: 36)
+            .background(Circle().fill(theme.field))
+    }
+}
+
+/// Pay with: TAO, or any subnet's stake, searched by name or number.
+struct DepositAssetSheet: View {
+    @Environment(\.theme) private var theme
+    @Environment(\.dismiss) private var dismiss
+    let subnets: [DepositSubnet]
+    @Binding var asset: DepositAsset
+    @State private var search = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if "tao".contains(search.lowercased()) || search.isEmpty {
+                    row(.tao, badge: "τ", detail: "Bittensor")
+                }
+                let found = subnets.filter { $0.matches(search) }
+                if !found.isEmpty {
+                    Section("Subnet alpha") {
+                        ForEach(found) { subnet in
+                            row(.alpha(subnet), badge: "\(subnet.netuid)", detail: String(format: "%.4f τ", subnet.priceTao))
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(theme.bg)
+            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search subnets")
+            .navigationTitle("Pay with")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+        }
+        .tint(theme.accent)
+    }
+
+    private func row(_ choice: DepositAsset, badge: String, detail: String) -> some View {
+        Button {
+            Haptics.pick()
+            asset = choice
+            dismiss()
+        } label: {
+            HStack(spacing: 12) {
+                DepositBadge(text: badge)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(choice.name).font(theme.font(Theme.body)).foregroundStyle(theme.text)
+                    Text(detail).font(theme.font(Theme.tiny)).foregroundStyle(theme.muted)
+                }
+                Spacer()
+                if choice == asset {
+                    Image(systemName: "checkmark").font(.system(size: 15, weight: .semibold)).foregroundStyle(theme.accent)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(theme.card)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(choice == asset ? .isSelected : [])
+    }
+}
+
+/// Where to send it, and what became of it: the address, then the deposit arriving.
+struct DepositSendSheet: View {
+    @Environment(\.theme) private var theme
+    @Environment(\.dismiss) private var dismiss
+    let info: DepositInfo
+    let asset: DepositAsset
+    let amount: String
+    let worth: String
+    /// The deposit that came in while this sheet was open.
+    let arrived: DepositInfo.Deposit?
+    @State private var copied = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Text(asset.send(amount))
+                .font(theme.font(22, weight: .semibold))
+                .foregroundStyle(theme.text)
+                .multilineTextAlignment(.center)
+                .padding(.top, 36)
+            Text(worth)
+                .font(theme.font(Theme.small))
+                .foregroundStyle(theme.muted)
+                .padding(.top, 4)
+
+            if let qr = DepositPage.qr(info.address) {
+                // Black on white with its quiet zone, in either theme: what a scanner needs.
+                Image(uiImage: qr).interpolation(.none).resizable().scaledToFit()
+                    .frame(width: 200, height: 200)
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color.white))
+                    .padding(.top, 28)
+                    .accessibilityLabel("QR code of the deposit address")
+            }
+            // The whole address, never shortened: this is where the money goes. Two even lines:
+            // left to wrap, the text system hyphenates it, and an address has no hyphen.
+            Button(action: copy) {
+                VStack(spacing: 10) {
+                    Text("\(info.address.prefix(info.address.count / 2))\n\(info.address.dropFirst(info.address.count / 2))")
+                        .font(.system(.footnote, design: .monospaced)).foregroundStyle(theme.text)
+                        .multilineTextAlignment(.center)
+                        .accessibilityLabel("Deposit address")
+                        .accessibilityValue(info.address)
+                        .accessibilityIdentifier("deposit-address")
+                    HStack(spacing: 6) {
+                        Image(systemName: copied ? "checkmark" : "square.on.square")
+                            .font(.system(size: 13, weight: .medium))
+                            .contentTransition(.symbolEffect(.replace))
+                        Text(copied ? "Copied" : "Copy address")
+                    }
+                    .font(theme.font(Theme.small, weight: .medium))
+                    .foregroundStyle(copied ? theme.online : theme.accent)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 20)
+            .accessibilityLabel(copied ? "Copied" : "Copy deposit address")
+            .accessibilityIdentifier("deposit-copy")
+
+            Text(asset == .tao
+                 ? "Send from your linked wallet, \(WalletPage.short(info.linked ?? ""))."
+                 : "Use Transfer Stake from your linked wallet, \(WalletPage.short(info.linked ?? "")). Unstaking first would send TAO.")
+                .font(theme.font(Theme.tiny))
+                .foregroundStyle(theme.muted)
+                .multilineTextAlignment(.center)
+                .padding(.top, 20)
+
+            Spacer(minLength: 20)
+
+            status
+                .font(theme.font(Theme.small, weight: .medium))
+                .frame(maxWidth: .infinity, minHeight: 52)
+                .background(Capsule().fill(theme.card))
+                .overlay(Capsule().strokeBorder(theme.separator, lineWidth: 0.5))
+                .animation(.snappy, value: arrived)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("deposit-status")
+
+            Button("Done") { dismiss() }
+                .font(theme.font(Theme.body))
+                .foregroundStyle(theme.accent)
+                .frame(minHeight: 44)
+                .padding(.top, 8)
+        }
+        .padding(.horizontal, 24)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.bg.ignoresSafeArea())
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+        .onChange(of: arrived?.status) { _, now in if now == .credited { Haptics.send() } }
+    }
+
+    /// Nothing yet, seen on the network, credited, or held: one line, one mark.
+    @ViewBuilder private var status: some View {
+        switch arrived?.status {
+        case nil:
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("Waiting for your deposit").foregroundStyle(theme.muted)
+            }
+        case .waiting:
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("Received. Adding credits").foregroundStyle(theme.text)
+            }
+        case .credited:
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(theme.online)
+                Text("\(arrived?.usd.map(DepositInfo.dollars) ?? "Credits") added").foregroundStyle(theme.text)
+            }
+        case .held:
+            HStack(spacing: 8) {
+                Image(systemName: "clock").foregroundStyle(theme.muted)
+                Text("Received. Held for review").foregroundStyle(theme.text)
+            }
+        }
+    }
+
+    private func copy() {
+        UIPasteboard.general.string = info.address
         Haptics.pick()
-        copiedAt = Date()
         withAnimation(.snappy) { copied = true }
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(1.5))
@@ -335,7 +618,6 @@ struct DepositPage: View {
     }
 }
 
-/// Twelve numbered words, two columns, easy to copy onto paper, and one Copy button underneath.
 struct PhraseGrid: View {
     @Environment(\.theme) private var theme
     let phrase: String

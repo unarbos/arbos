@@ -90,9 +90,12 @@ struct DepositInfo: Decodable, Equatable {
         let creditedAt: Int64?
         /// Above the relay's review cap: a person grants it by hand.
         let held: Bool
+        /// Stake, not TAO: its subnet and the alpha in 1e-9. `rao` is then its worth in TAO.
+        var netuid: Int? = nil
+        var alpha: Int64? = nil
 
         enum CodingKeys: String, CodingKey {
-            case block, rao, usd, held
+            case block, rao, usd, held, netuid, alpha
             case creditedAt = "credited_at"
         }
 
@@ -104,6 +107,11 @@ struct DepositInfo: Decodable, Equatable {
 
         var status: Status { creditedAt != nil ? .credited : held ? .held : .waiting }
         var tao: String { DepositInfo.tao(rao: rao) }
+        /// What was sent: "0.03 τ", or "40 α · Subnet 64" for stake.
+        var sent: String {
+            guard let netuid, let alpha else { return tao }
+            return "\(DepositInfo.amount(rao: alpha)) α · Subnet \(netuid)"
+        }
     }
 
     let address: String
@@ -127,6 +135,8 @@ struct DepositInfo: Decodable, Equatable {
     var price: Double? { taoUsd.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } }
 
     static func tao(rao: Int64) -> String { walletFormatTao(rao: String(rao)) }
+    /// "1.5" for 1_500_000_000: an amount with no unit and no rounding.
+    static func amount(rao: Int64) -> String { String(tao(rao: rao).dropLast(2)) }
     static func dollars(_ usd: Double) -> String { String(format: "$%.2f", usd) }
 
     /// "≈ $9.26" for an amount in rao; nil with no price, never a guess.
@@ -144,6 +154,52 @@ struct DepositInfo: Decodable, Equatable {
     func shouldPoll(copiedAt: Date?, now: Date) -> Bool {
         deposits.contains { $0.status == .waiting }
             || copiedAt.map { now.timeIntervalSince($0) < Self.copyWindow } == true
+    }
+}
+
+/// One row of `GET /me/credits/deposit/subnets`: a subnet whose stake pays for credits.
+struct DepositSubnet: Decodable, Equatable, Identifiable {
+    let netuid: Int
+    let name: String
+    /// One alpha in TAO, at the pool's price.
+    let priceTao: Double
+
+    var id: Int { netuid }
+
+    enum CodingKeys: String, CodingKey {
+        case netuid, name
+        case priceTao = "price_tao"
+    }
+
+    /// Does a search for `text` find this subnet? By name, or by number ("64", "sn64").
+    func matches(_ text: String) -> Bool {
+        let q = text.trimmingCharacters(in: .whitespaces).lowercased()
+        return q.isEmpty || name.lowercased().contains(q) || "sn\(netuid)".contains(q) || "subnet \(netuid)".contains(q)
+    }
+}
+
+/// `GET /me/credits/deposit/quote`: what an amount of stake would be credited as now.
+struct DepositQuote: Decodable, Equatable {
+    let tao: Double
+    let usd: Double?
+    /// A deposit of it would wait for a person: too large for its pool, or above the cap.
+    let held: Bool
+}
+
+/// What a person pays with.
+enum DepositAsset: Equatable {
+    case tao
+    case alpha(DepositSubnet)
+
+    var symbol: String { self == .tao ? "τ" : "α" }
+    var name: String {
+        if case .alpha(let subnet) = self { return subnet.name }
+        return "TAO"
+    }
+    /// "Send 1.5 τ" / "Send 40 α on subnet 64".
+    func send(_ amount: String) -> String {
+        if case .alpha(let subnet) = self { return "Send \(amount) α on subnet \(subnet.netuid)" }
+        return "Send \(amount) τ"
     }
 }
 
@@ -240,8 +296,13 @@ func walletWords(_ error: Error) -> String {
 
 extension RelayAPI {
     /// `PUT /me/wallet`: people can pay this account by handle.
-    func linkWallet(address: String, proof: String) async throws {
-        _ = try await request("PUT", "/me/wallet", body: ["address": address, "proof": proof])
+    /// `visible`: people with a direct chat can see the address (to pay by handle). A link made
+    /// to pay for credits leaves it off, and the address stays private.
+    func linkWallet(address: String, proof: String, visible: Bool = false) async throws {
+        // Sent only when asked for: a relay from before the field refuses a body that has it.
+        var body: [String: Any] = ["address": address, "proof": proof]
+        if visible { body["visible"] = true }
+        _ = try await request("PUT", "/me/wallet", body: body)
     }
 
     func unlinkWallet() async throws {
@@ -261,6 +322,26 @@ extension RelayAPI {
         } catch let e as RelayError where e.status == 404 {
             return nil
         }
+    }
+
+    /// `GET /me/credits/deposit/subnets`; empty when this relay quotes no stake (404).
+    func depositSubnets() async throws -> [DepositSubnet] {
+        struct Reply: Decodable { let subnets: [DepositSubnet] }
+        do {
+            return try await decode(Reply.self, "GET", "/me/credits/deposit/subnets").subnets
+                .filter { $0.netuid > 0 && $0.priceTao.isFinite && $0.priceTao > 0 }
+        } catch let e as RelayError where e.status == 404 {
+            return []
+        }
+    }
+
+    /// `GET /me/credits/deposit/quote`: `alpha` in 1e-9.
+    func depositQuote(netuid: Int, alpha: Int64) async throws -> DepositQuote {
+        let quote = try await decode(DepositQuote.self, "GET", "/me/credits/deposit/quote?netuid=\(netuid)&alpha=\(alpha)")
+        guard quote.tao.isFinite, quote.tao >= 0, quote.usd.map({ $0.isFinite && $0 >= 0 }) != false else {
+            throw RelayError(status: 0, message: "The relay returned an unreadable DepositQuote")
+        }
+        return quote
     }
 
     /// Someone's linked address, or nil when they have not turned payments on.
@@ -284,6 +365,25 @@ extension AppModel {
         if isFixture { return AppModel.fixtureDeposits }
         #endif
         return try await accountWork()?.api.deposits()
+    }
+
+    /// The subnets whose stake pays for credits; empty when only TAO does.
+    func loadDepositSubnets() async throws -> [DepositSubnet] {
+        #if DEBUG || ARBOS_FIXTURE
+        if isFixture { return AppModel.fixtureDepositSubnets }
+        #endif
+        return try await accountWork()?.api.depositSubnets() ?? []
+    }
+
+    /// What `alpha` (1e-9) of a subnet's stake would be credited as now; nil when signed out.
+    func depositQuote(_ subnet: DepositSubnet, alpha: Int64) async throws -> DepositQuote? {
+        #if DEBUG || ARBOS_FIXTURE
+        if isFixture {
+            let tao = Double(alpha) / 1e9 * subnet.priceTao
+            return DepositQuote(tao: tao, usd: tao * 308.52, held: tao > 25)
+        }
+        #endif
+        return try await accountWork()?.api.depositQuote(netuid: subnet.netuid, alpha: alpha)
     }
 
     /// Right after the Matrix client starts. The phrase on this device opens (or, on the
