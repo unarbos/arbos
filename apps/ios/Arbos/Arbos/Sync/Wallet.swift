@@ -115,6 +115,9 @@ struct DepositInfo: Decodable, Equatable {
     }
 
     let address: String
+    /// `address` is this account's own: whatever arrives there is credited, whoever sent it.
+    /// Absent from an older relay, whose one address credits by linked sender.
+    var personal: Bool? = nil
     /// The address this account linked, or nil.
     let linked: String?
     /// Newest first.
@@ -123,9 +126,13 @@ struct DepositInfo: Decodable, Equatable {
     let taoUsd: Double?
 
     enum CodingKeys: String, CodingKey {
-        case address, linked, deposits
+        case address, personal, linked, deposits
         case taoUsd = "tao_usd"
     }
+
+    /// Can a deposit sent now be credited? To an address of one's own, always; to the shared
+    /// one, only from a linked wallet.
+    var canReceive: Bool { personal == true || linked != nil }
 
     static let pollSeconds: Double = 5
     /// How long after the address was copied a deposit is looked for.

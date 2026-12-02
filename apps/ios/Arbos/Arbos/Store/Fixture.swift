@@ -44,7 +44,8 @@ extension AppModel {
     /// The addresses are Substrate's well-known development accounts.
     static let fixtureDeposits = DepositInfo(
         address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
-        linked: "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+        personal: true,
+        linked: nil,
         deposits: [
             .init(block: 7_204_118, rao: 30_000_000, usd: nil, creditedAt: nil, held: false),
             .init(block: 7_203_871, rao: 50_000_000, usd: 15.43, creditedAt: 1, held: false),

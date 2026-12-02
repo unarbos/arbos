@@ -270,7 +270,7 @@ struct DepositPage: View {
                 }
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Wallet and past deposits")
+            .accessibilityLabel("Past deposits")
             .accessibilityIdentifier("deposit-wallet")
         }
         .padding(.horizontal, 20)
@@ -383,12 +383,12 @@ struct DepositPage: View {
     /// linked it leads there. It sits over the wave, which leaves from it.
     private func action(_ info: DepositInfo) -> some View {
         let sending = sendingSince != nil
-        let ready = sending || info.linked == nil || units != nil
+        let ready = sending || !info.canReceive || units != nil
         return Button {
             if sending {
                 // Mid-wave the button is still Continue, already pressed: a second tap is nothing.
                 if arrivedAtSend { dismiss() }
-            } else if info.linked == nil {
+            } else if !info.canReceive {
                 showWallet = true
             } else {
                 Haptics.send()
@@ -396,7 +396,7 @@ struct DepositPage: View {
                 sendingSince = Date()
             }
         } label: {
-            Text(arrivedAtSend ? "Done" : info.linked == nil ? "Link a wallet" : "Continue")
+            Text(arrivedAtSend ? "Done" : info.canReceive ? "Continue" : "Link a wallet")
                 .font(theme.font(Theme.body, weight: .semibold))
                 .contentTransition(.opacity)
                 .animation(.easeInOut(duration: 0.25), value: arrivedAtSend)
@@ -496,13 +496,18 @@ struct DepositWalletPage: View {
     @State private var errorDetailsOpen = false
 
     var body: some View {
-        SettingsPage(title: "Wallet and deposits") {
+        SettingsPage(title: info?.personal == true ? "Deposits" : "Wallet and deposits") {
             if let error {
                 ErrorNote(id: "deposit-wallet-error", error: error, detailsOpen: $errorDetailsOpen)
             }
             if let info {
-                wallet(info)
-                if !info.deposits.isEmpty {
+                // An address of one's own needs no linked wallet.
+                if info.personal != true { wallet(info) }
+                if info.deposits.isEmpty {
+                    SettingsGroup(footer: "Deposits you send appear here once the network has seen them.") {
+                        SettingsValueRow("Deposits", value: "None yet")
+                    }
+                } else {
                     SettingsGroup(header: "Deposits") {
                         ForEach(Array(info.deposits.enumerated()), id: \.offset) { _, deposit in
                             PaneRow(title: deposit.sent, subtitle: deposit.status.rawValue, value: deposit.usd.map(DepositInfo.dollars))
@@ -709,9 +714,7 @@ struct DepositSend: View {
             .accessibilityLabel(copied ? "Copied" : "Copy deposit address")
             .accessibilityIdentifier("deposit-copy")
 
-            Text(asset == .tao
-                 ? "Send from your linked wallet, \(WalletPage.short(info.linked ?? ""))."
-                 : "Use Transfer Stake from your linked wallet, \(WalletPage.short(info.linked ?? "")). Unstaking first would send TAO.")
+            Text(Self.how(asset, info))
                 .font(theme.font(Theme.tiny))
                 .foregroundStyle(theme.muted)
                 .multilineTextAlignment(.center)
@@ -732,6 +735,15 @@ struct DepositSend: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear { turning = true }
         .onChange(of: arrived?.status) { _, now in if now == .credited { Haptics.send() } }
+    }
+
+    /// One line on how to send. An address of one's own takes it from anywhere; the shared
+    /// one only from the linked wallet. Stake must be transferred, not unstaked.
+    static func how(_ asset: DepositAsset, _ info: DepositInfo) -> String {
+        let from = info.personal == true
+            ? "This address is yours: send from any wallet or exchange."
+            : "Send from your linked wallet, \(WalletPage.short(info.linked ?? ""))."
+        return asset == .tao ? from : "\(from) Use Transfer Stake: unstaking first would send TAO."
     }
 
     /// A drawn spinner: the system one is a UIKit view, which the wave cannot carry.
