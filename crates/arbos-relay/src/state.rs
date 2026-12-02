@@ -130,6 +130,9 @@ pub struct Config {
     pub deposit_daily_max_tao: f64,
     /// The Bittensor node the deposit watcher reads (`ARBOS_CHAIN_RPC`).
     pub chain_rpc: String,
+    /// Backprop's API key (`ARBOS_BACKPROP_API_KEY`): the subnet list and the stake quotes of
+    /// the deposit screen. Unset, the screen offers TAO only. Nothing is credited from it.
+    pub backprop_api_key: Option<String>,
     /// Credits a new GitHub account starts with (`ARBOS_DEFAULT_GRANT_USD`).
     pub default_grant_usd: f64,
     /// Soft per-user daily debit cap for new accounts (`ARBOS_DEFAULT_DAILY_CAP_USD`).
@@ -862,6 +865,7 @@ pub(crate) mod test_support {
             deposit_max_tao: 25.0,
             deposit_daily_max_tao: 100.0,
             chain_rpc: String::new(),
+            backprop_api_key: None,
             default_grant_usd: 100.0,
             default_account_limit: crate::credits::SpendLimit::Unlimited,
             global_daily_cap_usd: 500.0,

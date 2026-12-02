@@ -250,8 +250,9 @@ UPGRADE_KEYS=(ARBOS_UPGRADE_MAX_WORK_MIB ARBOS_UPGRADE_PART_MIB ARBOS_UPGRADE_AT
 # ARBOS_DEPOSIT_ADDRESS is the cold wallet that takes TAO for credits, ARBOS_CHAIN_RPC the node the
 # relay watches it through, ARBOS_DEPOSIT_MAX_TAO the largest deposit credited without a person and
 # ARBOS_DEPOSIT_DAILY_MAX_TAO the most credited in 24 hours (crates/arbos-relay/src/deposits.rs); no
-# address = no deposits.
-CREDIT_KEYS=(ARBOS_DEFAULT_GRANT_USD ARBOS_DEFAULT_DAILY_CAP_USD ARBOS_GLOBAL_DAILY_CAP_USD ARBOS_DEPOSIT_ADDRESS ARBOS_CHAIN_RPC ARBOS_DEPOSIT_MAX_TAO ARBOS_DEPOSIT_DAILY_MAX_TAO)
+# address = no deposits. ARBOS_BACKPROP_API_KEY turns on the deposit screen's subnet list and stake
+# quotes; unset = the screen offers TAO only.
+CREDIT_KEYS=(ARBOS_DEFAULT_GRANT_USD ARBOS_DEFAULT_DAILY_CAP_USD ARBOS_GLOBAL_DAILY_CAP_USD ARBOS_DEPOSIT_ADDRESS ARBOS_CHAIN_RPC ARBOS_DEPOSIT_MAX_TAO ARBOS_DEPOSIT_DAILY_MAX_TAO ARBOS_BACKPROP_API_KEY)
 # Bittensor subnet inference providers (crates/arbos-relay/src/proxy.rs, `subnet_of`): a key turns on
 # the models named `saygm/...` or `engy/...`. Kept from the env file; unset = that provider is off.
 # ARBOS_PROVIDER_LOW_BALANCE_USD is the prepaid balance under which the relay and the alerts warn ($50).
