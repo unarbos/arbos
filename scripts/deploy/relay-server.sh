@@ -255,7 +255,8 @@ UPGRADE_KEYS=(ARBOS_UPGRADE_MAX_WORK_MIB ARBOS_UPGRADE_PART_MIB ARBOS_UPGRADE_AT
 # given a deposit address of their own derived from it, and its secret never comes here.
 CREDIT_KEYS=(ARBOS_DEFAULT_GRANT_USD ARBOS_DEFAULT_DAILY_CAP_USD ARBOS_GLOBAL_DAILY_CAP_USD ARBOS_DEPOSIT_ADDRESS ARBOS_CHAIN_RPC ARBOS_DEPOSIT_MAX_TAO ARBOS_DEPOSIT_DAILY_MAX_TAO ARBOS_BACKPROP_API_KEY ARBOS_DEPOSIT_ROOT)
 # Bittensor subnet inference providers (crates/arbos-relay/src/proxy.rs, `subnet_of`): a key turns on
-# the models named `saygm/...` or `engy/...`. Kept from the env file; unset = that provider is off.
+# the models named `saygm/...` or `engy/...`. The two keys come from the vault (below), else are kept
+# from the env file; unset = that provider is off.
 # ARBOS_PROVIDER_LOW_BALANCE_USD is the prepaid balance under which the relay and the alerts warn ($50).
 SUBNET_KEYS=(SAYGM_API_KEY ENGY_API_KEY ARBOS_SAYGM_BASE ARBOS_ENGY_BASE ARBOS_PROVIDER_LOW_BALANCE_USD)
 # Prometheus (docs/metrics.md): the loopback address the relay serves GET /metrics on, e.g.
@@ -273,6 +274,11 @@ SITES_KEYS=(ARBOS_SITES_R2_BUCKET ARBOS_SITES_R2_ENDPOINT ARBOS_SITES_R2_ACCESS_
 if command -v op >/dev/null 2>&1 && [[ -n "${OP_SERVICE_ACCOUNT_TOKEN:-}" ]]; then
   for k in "${MATRIX_KEYS[@]:1}"; do
     [[ -n "${!k:-}" ]] || printf -v "$k" '%s' "$(opread "op://Arbos/Arbos Matrix/$k")"
+  done
+  # Subnet inference keys: one vault item "Arbos subnet inference" with a field per key. Rotating a
+  # key is changing its field and deploying; the copy in the env file is only what the last deploy read.
+  for k in SAYGM_API_KEY ENGY_API_KEY; do
+    [[ -n "${!k:-}" ]] || printf -v "$k" '%s' "$(opread "op://Arbos/Arbos subnet inference/$k" | tr -d '[:space:]')"
   done
   : "${ARBOS_SITES_R2_ENDPOINT:=$(opread 'op://Arbos/skikpa5qypq44rdm7tsm74dfea/credential' | tr -d '[:space:]')}"
   : "${ARBOS_SITES_R2_ACCESS_KEY_ID:=$(opread 'op://Arbos/5zos64ftkkhow3yd2ualigad44/credential' | tr -d '[:space:]')}"
