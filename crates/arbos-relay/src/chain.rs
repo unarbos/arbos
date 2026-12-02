@@ -78,7 +78,7 @@ impl subxt::rpcs::RpcClientT for HttpRpc {
     }
 }
 
-fn ss58(account: &[u8; 32]) -> String {
+pub(crate) fn ss58(account: &[u8; 32]) -> String {
     AccountId32(*account).to_string()
 }
 
@@ -97,6 +97,17 @@ pub struct Deposit {
     pub stake: Option<(u16, u64)>,
     /// Stake whose sale would move its pool's price too far: never credited from here.
     pub thin: bool,
+    /// The user whose own deposit address it arrived at. `None`: it arrived at the treasury,
+    /// and is for whoever linked the address it came from.
+    pub payee: Option<String>,
+}
+
+/// Whose an address that takes deposits is.
+pub enum Recipient {
+    /// The one treasury address: a deposit there is told apart by its sender.
+    Treasury,
+    /// A user's own deposit address.
+    Person(String),
 }
 
 /// Selling one deposit's alpha may cost this share of its value in slippage, in parts per
@@ -243,6 +254,7 @@ impl Chain {
                         rao,
                         stake: None,
                         thin: false,
+                        payee: None,
                     },
                 ));
             }
@@ -307,6 +319,7 @@ impl Chain {
                         rao: 0,
                         stake: Some((netuid, alpha)),
                         thin: false,
+                        payee: None,
                     },
                 ));
             }
@@ -333,18 +346,23 @@ impl Chain {
         Ok((field(0), field(4)))
     }
 
-    /// Block `number`'s hash and what it paid `treasury`. The caller keeps `number` at or below
+    /// Block `number`'s hash and what it paid an address `ours` knows, each deposit with its
+    /// payee. `ours` is asked about every address paid in the block; its failure is the
+    /// block's, never a deposit passed over. The caller keeps `number` at or below
     /// [`Chain::finalized`].
     pub async fn deposits(
         &self,
         number: u64,
-        treasury: &str,
+        ours: &(dyn Fn(&str) -> anyhow::Result<Option<Recipient>> + Sync),
     ) -> anyhow::Result<(String, Vec<Deposit>)> {
-        let treasury = crate::wallets::public_key(treasury)
-            .ok_or_else(|| anyhow::anyhow!("not a Bittensor address"))?;
         let (hash, payments) = self.payments(number).await?;
         let mut paid = Vec::new();
-        for (_, mut deposit) in payments.into_iter().filter(|(to, _)| *to == treasury) {
+        for (to, mut deposit) in payments {
+            match ours(&ss58(&to))? {
+                None => continue,
+                Some(Recipient::Treasury) => {}
+                Some(Recipient::Person(user)) => deposit.payee = Some(user),
+            }
             if let Some((netuid, alpha)) = deposit.stake {
                 let (tao, slippage) = self.sale(number, netuid, alpha).await?;
                 anyhow::ensure!(tao <= i64::MAX as u64, "a stake sale of {tao} rao");
@@ -442,7 +460,9 @@ mod tests {
         let (_, paid) = chain.payments(9_632_228).await.unwrap();
         let (to, d) = paid.iter().find(|(_, d)| d.stake.is_some()).unwrap();
         assert_eq!(d.stake, Some((62, 201_723_987_000)));
-        let (_, mine) = chain.deposits(9_632_228, &ss58(to)).await.unwrap();
+        let to = ss58(to);
+        let theirs = |a: &str| Ok((a == to).then_some(Recipient::Treasury));
+        let (_, mine) = chain.deposits(9_632_228, &theirs).await.unwrap();
         let mine = mine.iter().find(|m| m.index == d.index).unwrap();
         assert_eq!((mine.rao, mine.thin), (1_338_286_665, false));
     }
@@ -463,7 +483,9 @@ mod tests {
                 }
                 tao += 1;
                 // And through the public door, as that payee's treasury.
-                let (_, mine) = chain.deposits(n, &ss58(&to)).await.unwrap();
+                let to = ss58(&to);
+                let theirs = |a: &str| Ok((a == to).then_some(Recipient::Treasury));
+                let (_, mine) = chain.deposits(n, &theirs).await.unwrap();
                 assert!(mine.contains(&d));
             }
         }

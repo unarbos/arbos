@@ -32,6 +32,62 @@ CREATE TABLE IF NOT EXISTS user_wallets (
 );
 "#;
 
+/// Where under the deposit root a user's own deposit address is: `/arbos/deposit/<user id>`.
+pub const DEPOSIT_PATH: [&str; 2] = ["arbos", "deposit"];
+
+/// A soft junction's chain code, by Substrate's rule for a path segment: a segment that reads as
+/// a `u64` is that number, little-endian; any other is the SCALE-encoded string. Either encoding,
+/// zero-padded to 32 bytes, or its BLAKE2b-256 when longer.
+fn junction(segment: &str) -> Option<[u8; 32]> {
+    use blake2::digest::{consts::U32, Digest};
+    let encoded = match segment.parse::<u64>() {
+        Ok(n) => n.to_le_bytes().to_vec(),
+        Err(_) => {
+            // SCALE's compact length: one byte below 64, two below 16384 (no segment is longer).
+            let len = segment.len();
+            let mut e = match len {
+                0..=63 => vec![(len as u8) << 2],
+                64..=16383 => (((len as u16) << 2) | 1).to_le_bytes().to_vec(),
+                _ => return None,
+            };
+            e.extend_from_slice(segment.as_bytes());
+            e
+        }
+    };
+    let mut code = [0u8; 32];
+    if encoded.len() > 32 {
+        code.copy_from_slice(&blake2::Blake2b::<U32>::digest(&encoded));
+    } else {
+        code[..encoded.len()].copy_from_slice(&encoded);
+    }
+    Some(code)
+}
+
+/// The address of `<root>/<segment>/<segment>…`: Substrate's soft derivation of an sr25519 key,
+/// which needs the root's public key and nothing else. Whoever holds the root's phrase reaches
+/// the same account as `<phrase>/<segment>/…` in any Substrate tool. `None` when `root` is not a
+/// key or a segment is too long.
+///
+/// Soft derivation has a price: a child's secret and the root's public key together give the
+/// root's secret. No child's secret may ever be made anywhere online, nor given to a user.
+pub fn derived_address(root: &[u8; 32], path: &[&str]) -> Option<String> {
+    use schnorrkel::derive::Derivation;
+    let mut key = schnorrkel::PublicKey::from_bytes(root).ok()?;
+    for segment in path {
+        let code = schnorrkel::derive::ChainCode(junction(segment)?);
+        key = key.derived_key_simple(code, []).0;
+    }
+    Some(crate::chain::ss58(&key.to_bytes()))
+}
+
+/// `user_id`'s own deposit address under `root`: `<root>/arbos/deposit/<user id>`. The same
+/// from the user ID alone, so every user's address can be worked out again from the list of
+/// users, by the relay or by whoever holds the root.
+pub fn deposit_address(root: &[u8; 32], user_id: &str) -> Option<String> {
+    let [a, b] = DEPOSIT_PATH;
+    derived_address(root, &[a, b, user_id])
+}
+
 /// Must match `arbos_wallet::link_message` byte for byte.
 pub fn link_message(user_id: &str, address: &str) -> String {
     format!("arbos/wallet-link/v1\nuser:{user_id}\naddress:{address}")
@@ -238,6 +294,54 @@ pub async fn user_wallet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the relay derives from the root's public key is the account its holder derives
+    /// from the secret: from a URI root and from a recovery phrase, through numeric segments,
+    /// short strings and a string long enough to be hashed.
+    #[test]
+    fn a_derived_address_is_the_one_the_roots_holder_derives_from_the_secret() {
+        use std::str::FromStr;
+        use subxt_signer::{sr25519::Keypair, SecretUri};
+        let key = |uri: &str| {
+            Keypair::from_uri(&SecretUri::from_str(uri).unwrap())
+                .unwrap()
+                .public_key()
+                .0
+        };
+        let phrase = "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+        let long = "u".repeat(40);
+        for root in ["//Alice", phrase] {
+            for path in [
+                vec!["0"],
+                vec!["18446744073709551615"],
+                vec!["arbos", "deposit", "gh_350786814"],
+                vec!["arbos", "deposit", "test_01M7ASWK5JVP3QM4EPAZKNYN7J"],
+                vec!["arbos", "deposit", "12345"],
+                vec!["arbos", "deposit", long.as_str()],
+            ] {
+                assert_eq!(
+                    derived_address(&key(root), &path).unwrap(),
+                    crate::chain::ss58(&key(&format!("{root}/{}", path.join("/")))),
+                    "{root}/{}",
+                    path.join("/")
+                );
+            }
+        }
+        // Each user's is their own, and none is the root's.
+        let root = key(phrase);
+        assert_ne!(
+            deposit_address(&root, "gh_1"),
+            deposit_address(&root, "gh_2")
+        );
+        assert_ne!(
+            deposit_address(&root, "gh_1").unwrap(),
+            crate::chain::ss58(&root)
+        );
+        assert_eq!(
+            deposit_address(&root, "gh_1").unwrap(),
+            crate::chain::ss58(&key(&format!("{phrase}/arbos/deposit/gh_1")))
+        );
+    }
 
     /// Substrate's development phrase, root sr25519 key.
     const DEV: &str = "5DfhGyQdFobKM8NsWvEeAKk5EQQgYe9AydgJ7rMB6E1EqRzV";
