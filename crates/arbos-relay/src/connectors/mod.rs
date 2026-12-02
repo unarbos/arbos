@@ -887,6 +887,7 @@ mod tests {
             github_client_secret: None,
             auth_redirects: Vec::new(),
             deposit_address: None,
+            deposit_root: None,
             deposit_max_tao: 25.0,
             deposit_daily_max_tao: 100.0,
             chain_rpc: String::new(),

@@ -773,6 +773,8 @@ impl Db {
         // Stake deposits (additive): the subnet and the alpha of a deposit that was not TAO.
         let _ = c.execute("ALTER TABLE chain_deposits ADD COLUMN netuid INTEGER", []);
         let _ = c.execute("ALTER TABLE chain_deposits ADD COLUMN alpha INTEGER", []);
+        // Personal deposit addresses (additive): the user whose own address a deposit reached.
+        let _ = c.execute("ALTER TABLE chain_deposits ADD COLUMN payee TEXT", []);
         c.execute_batch(crate::agent_messages::SCHEMA)?;
         crate::db_secrets::migrate_secrets(&c);
         crate::shell_grants::ensure_schema(&c);

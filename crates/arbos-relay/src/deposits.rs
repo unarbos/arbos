@@ -10,6 +10,12 @@
 //!   2. a stored deposit whose sender is linked to a user is credited: the deposit row is
 //!      marked and the `deposit` ledger row written in one transaction, at TAO's USD price then.
 //!
+//! With `ARBOS_DEPOSIT_ROOT` set, each user has a deposit address of their own, derived from
+//! that root's public key (`wallets::derived_address`): what arrives there is theirs, whoever
+//! sent it, an exchange included. The root's secret is never on the relay; its holder reaches
+//! user number `n`'s funds as `<phrase>/<n>` and moves them on. The treasury address still
+//! takes deposits the old way, told apart by their sender:
+//!
 //! A deposit from an address nobody has linked waits, and is credited when its holder links it.
 //! Two users who both proved the same address: the one who linked it first is paid.
 //!
@@ -48,7 +54,7 @@ use serde_json::{json, Value};
 use arbos_core::ids::now_ms;
 
 use crate::auth::Principal;
-use crate::chain::{Chain, Deposit};
+use crate::chain::{Chain, Deposit, Recipient};
 use crate::signin::api_error;
 use crate::state::AppState;
 
@@ -57,8 +63,12 @@ CREATE TABLE IF NOT EXISTS chain_deposits (
   block_hash TEXT NOT NULL, event_index INTEGER NOT NULL, block INTEGER NOT NULL,
   from_address TEXT NOT NULL, rao INTEGER NOT NULL, held INTEGER NOT NULL DEFAULT 0,
   seen_at INTEGER NOT NULL, user_id TEXT, usd REAL, tao_usd REAL, credited_at INTEGER,
-  netuid INTEGER, alpha INTEGER,
+  netuid INTEGER, alpha INTEGER, payee TEXT,
   PRIMARY KEY (block_hash, event_index)
+);
+-- A user's own deposit address, `<root>/<n>`. `n` is never reused: it is the path to the money.
+CREATE TABLE IF NOT EXISTS deposit_addresses (
+  n INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL UNIQUE, address TEXT NOT NULL UNIQUE
 );
 CREATE INDEX IF NOT EXISTS chain_deposits_pending ON chain_deposits(from_address) WHERE credited_at IS NULL;
 CREATE INDEX IF NOT EXISTS chain_deposits_user ON chain_deposits(user_id);
@@ -76,11 +86,58 @@ const TAO_USD_URL: &str =
 /// A price outside this is a broken feed, not a market: nothing is credited until it is sane.
 const SANE_TAO_USD: std::ops::RangeInclusive<f64> = 1.0..=100_000.0;
 
-/// The sender's linked user, when there is one: the earliest link wins.
-const PAYEE: &str = "(SELECT w.user_id FROM user_wallets w WHERE w.address = d.from_address
-                      ORDER BY w.linked_at, w.user_id LIMIT 1)";
+/// Who a deposit is for: the user whose own address it arrived at, else the sender's linked
+/// user, when there is one (the earliest link wins).
+const PAYEE: &str =
+    "COALESCE(d.payee, (SELECT w.user_id FROM user_wallets w WHERE w.address = d.from_address
+                      ORDER BY w.linked_at, w.user_id LIMIT 1))";
 
 impl crate::db::Db {
+    /// `user_id`'s own deposit address under `root`, made the first time it is asked for.
+    fn deposit_address(&self, user_id: &str, root: &[u8; 32]) -> anyhow::Result<String> {
+        self.with(|c| {
+            let tx =
+                rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+            let known = tx
+                .query_row(
+                    "SELECT address FROM deposit_addresses WHERE user_id = ?1",
+                    params![user_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            if let Some(address) = known {
+                return Ok(address);
+            }
+            // The row first, for its number; the address needs the number.
+            tx.execute(
+                "INSERT INTO deposit_addresses(user_id, address) VALUES (?1, 'pending:' || ?1)",
+                params![user_id],
+            )?;
+            let n = tx.last_insert_rowid();
+            // `main` refuses to start on a root that is not a key, so this is a root that is.
+            let address = crate::wallets::derived_address(root, n as u64)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            tx.execute(
+                "UPDATE deposit_addresses SET address = ?2 WHERE n = ?1",
+                params![n, address],
+            )?;
+            tx.commit()?;
+            Ok(address)
+        })
+    }
+
+    /// The user whose own deposit address `address` is.
+    fn deposit_owner(&self, address: &str) -> anyhow::Result<Option<String>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT user_id FROM deposit_addresses WHERE address = ?1",
+                params![address],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+    }
+
     fn deposit_cursor(&self) -> anyhow::Result<Option<u64>> {
         self.with(|c| {
             c.query_row("SELECT block FROM chain_cursor WHERE id = 1", [], |r| {
@@ -106,8 +163,8 @@ impl crate::db::Db {
             for d in deposits {
                 tx.execute(
                     "INSERT OR IGNORE INTO chain_deposits
-                       (block_hash, event_index, block, from_address, rao, held, seen_at, netuid, alpha)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5 > ?6 OR ?8, ?7, ?9, ?10)",
+                       (block_hash, event_index, block, from_address, rao, held, seen_at, netuid, alpha, payee)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5 > ?6 OR ?8, ?7, ?9, ?10, ?11)",
                     params![
                         hash,
                         d.index,
@@ -118,7 +175,8 @@ impl crate::db::Db {
                         now_ms(),
                         d.thin,
                         d.stake.map(|s| s.0),
-                        d.stake.map(|s| s.1 as i64)
+                        d.stake.map(|s| s.1 as i64),
+                        d.payee
                     ],
                 )?;
             }
@@ -212,7 +270,7 @@ impl crate::db::Db {
             c.prepare(
                 "SELECT block, rao, usd, credited_at, credited_at IS NULL AND held, netuid, alpha
                  FROM chain_deposits
-                 WHERE user_id = ?1 OR (credited_at IS NULL AND from_address = ?2)
+                 WHERE user_id = ?1 OR (credited_at IS NULL AND (payee = ?1 OR (payee IS NULL AND from_address = ?2)))
                  ORDER BY block DESC, event_index DESC LIMIT 50",
             )?
             .query_map(params![user_id, linked], |r| {
@@ -265,14 +323,25 @@ fn rao(tao: f64) -> i64 {
 
 /// Read the finalized blocks not read yet. Any failure leaves the cursor where it was; the
 /// next tick reads the block again.
-async fn read_blocks(state: &AppState, chain: &Chain, treasury: &str) -> anyhow::Result<()> {
+async fn read_blocks(
+    state: &AppState,
+    chain: &Chain,
+    treasury: Option<&str>,
+) -> anyhow::Result<()> {
+    // Whose an address paid in a block is: the treasury, a user's own, or nobody's here.
+    let ours = |address: &str| -> anyhow::Result<Option<Recipient>> {
+        if treasury == Some(address) {
+            return Ok(Some(Recipient::Treasury));
+        }
+        Ok(state.db.deposit_owner(address)?.map(Recipient::Person))
+    };
     // A load-balanced endpoint may answer the head and the block from different backends.
     let head = chain.finalized().await?.saturating_sub(2);
     let max_rao = rao(state.cfg.deposit_max_tao);
     // The first run starts at the head: money sent before the watcher existed is not looked for.
     let next = state.db.deposit_cursor()?.map_or(head, |c| c + 1);
     for number in next..=head.min(next.saturating_add(BLOCKS_PER_TICK)) {
-        let (hash, deposits) = chain.deposits(number, treasury).await?;
+        let (hash, deposits) = chain.deposits(number, &ours).await?;
         for d in &deposits {
             tracing::info!(block = number, from = %d.from, rao = d.rao, stake = ?d.stake, "deposit seen");
             if d.thin || d.rao as i64 > max_rao {
@@ -300,9 +369,10 @@ async fn credit(state: &AppState) -> anyhow::Result<()> {
 }
 
 pub async fn spawn_watcher(state: AppState) {
-    let Some(treasury) = state.cfg.deposit_address.clone() else {
+    let treasury = state.cfg.deposit_address.clone();
+    if treasury.is_none() && state.cfg.deposit_root.is_none() {
         return;
-    };
+    }
     if !crate::credits::metered(&state) {
         tracing::warn!("ARBOS_DEPOSIT_ADDRESS is set but this relay keeps no credit balances (ARBOS_AUTH_MODE is not github): deposits are not watched");
         return;
@@ -320,7 +390,7 @@ pub async fn spawn_watcher(state: AppState) {
                 }
             }
             if let Some(c) = &chain {
-                if let Err(error) = read_blocks(&state, c, &treasury).await {
+                if let Err(error) = read_blocks(&state, c, treasury.as_deref()).await {
                     tracing::warn!(%error, "deposits: reading blocks");
                 }
             }
@@ -332,8 +402,10 @@ pub async fn spawn_watcher(state: AppState) {
     });
 }
 
-/// `GET /me/credits/deposit` → `{address, linked, deposits, tao_usd}`: where to send TAO, the
-/// address this user is credited from, and their deposits. 404 when the relay takes none.
+/// `GET /me/credits/deposit` → `{address, personal, linked, deposits, tao_usd}`: where to send,
+/// whether that address is this user's own (then anything sent there is theirs, and `linked`
+/// does not matter), the address they are credited from at the treasury, and their deposits.
+/// 404 when the relay takes none.
 pub async fn info(State(state): State<AppState>, principal: Principal) -> Response {
     let Principal::Device { user_id, .. } = &principal else {
         return api_error(
@@ -342,20 +414,22 @@ pub async fn info(State(state): State<AppState>, principal: Principal) -> Respon
             "a signed-in device is required",
         );
     };
-    let Some(address) = &state.cfg.deposit_address else {
-        return api_error(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "deposits are not enabled",
-        );
-    };
+    let root = state.cfg.deposit_root.as_deref();
+    let root = root.and_then(crate::wallets::public_key);
+    if root.is_none() && state.cfg.deposit_address.is_none() {
+        return deposits_off();
+    }
     let found = state.db.wallet(user_id).and_then(|linked| {
         let deposits = state.db.deposits_of(user_id, linked.as_deref())?;
-        Ok((linked, deposits))
+        let address = match &root {
+            Some(root) => state.db.deposit_address(user_id, root)?,
+            None => state.cfg.deposit_address.clone().unwrap_or_default(),
+        };
+        Ok((address, linked, deposits))
     });
     match found {
-        Ok((linked, deposits)) => Json(json!({
-            "address": address, "linked": linked, "deposits": deposits,
+        Ok((address, linked, deposits)) => Json(json!({
+            "address": address, "personal": root.is_some(), "linked": linked, "deposits": deposits,
             "tao_usd": tao_quote(&state.http).await,
         }))
         .into_response(),
@@ -646,6 +720,7 @@ mod tests {
             rao,
             stake: None,
             thin: false,
+            payee: None,
         }
     }
 
@@ -670,10 +745,10 @@ mod tests {
         )
         .await
         .unwrap();
-        read_blocks(&state, &chain, ALICE).await.unwrap();
+        read_blocks(&state, &chain, Some(ALICE)).await.unwrap();
         let first = state.db.deposit_cursor().unwrap().expect("a cursor");
         tokio::time::sleep(PERIOD * 2).await;
-        read_blocks(&state, &chain, ALICE).await.unwrap();
+        read_blocks(&state, &chain, Some(ALICE)).await.unwrap();
         assert!(state.db.deposit_cursor().unwrap().unwrap() > first);
         assert!(SANE_TAO_USD.contains(&tao_usd(&state.http).await.unwrap()));
     }
@@ -778,6 +853,35 @@ mod tests {
             })
             .unwrap();
         assert_eq!(note, "40 alpha on subnet 64, worth 2 TAO at $200");
+    }
+
+    #[test]
+    fn a_deposit_to_a_users_own_address_is_theirs_whoever_sent_it() {
+        let state = test_state(AuthMode::Github);
+        let db = &state.db;
+        let root = crate::wallets::public_key(ALICE).unwrap();
+        // Made once, kept, and each user's is their own.
+        let mine = db.deposit_address("gh_1", &root).unwrap();
+        assert_eq!(db.deposit_address("gh_1", &root).unwrap(), mine);
+        let theirs = db.deposit_address("gh_2", &root).unwrap();
+        assert_ne!(mine, theirs);
+        assert_eq!(mine, crate::wallets::derived_address(&root, 1).unwrap());
+        assert_eq!(db.deposit_owner(&mine).unwrap().as_deref(), Some("gh_1"));
+        assert_eq!(db.deposit_owner(ALICE).unwrap(), None);
+
+        // Sent by a stranger's address, to gh_1's own: credited to gh_1 with nothing linked.
+        // gh_2 linked that sender, and is not paid for it.
+        db.set_wallet("gh_2", Some(ALICE)).unwrap();
+        let to_mine = Deposit {
+            payee: Some("gh_1".to_owned()),
+            ..deposit(1, 1_000_000_000)
+        };
+        db.record_block(10, "0xaa", &[to_mine], MAX).unwrap();
+        assert_eq!(db.deposits_of("gh_1", None).unwrap().len(), 1);
+        assert!(db.deposits_of("gh_2", Some(ALICE)).unwrap().is_empty());
+        assert_eq!(db.credit_deposits(200.0, DAY).unwrap(), (1, 0));
+        assert_eq!(balance(&state, "gh_1"), 200.0);
+        assert_eq!(db.credit_deposits(200.0, DAY).unwrap(), (0, 0));
     }
 
     #[test]

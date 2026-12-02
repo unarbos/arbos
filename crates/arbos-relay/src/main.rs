@@ -253,6 +253,13 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("ARBOS_AUTH_MODE=github needs ARBOS_GITHUB_CLIENT_ID and ARBOS_GITHUB_CLIENT_SECRET (or the ARBOS_GITHUB_OAUTH_CLIENT_* names)");
     }
 
+    let deposit_root = env_nonempty("ARBOS_DEPOSIT_ROOT");
+    if let Some(a) = &deposit_root {
+        anyhow::ensure!(
+            wallets::public_key(a).is_some_and(|k| wallets::derived_address(&k, 0).is_some()),
+            "ARBOS_DEPOSIT_ROOT is not a Bittensor sr25519 address"
+        );
+    }
     let deposit_address = env_nonempty("ARBOS_DEPOSIT_ADDRESS");
     if let Some(a) = &deposit_address {
         anyhow::ensure!(
@@ -344,6 +351,7 @@ async fn main() -> anyhow::Result<()> {
         github_client_secret,
         auth_redirects: auth_redirects_from_env(),
         deposit_address,
+        deposit_root,
         deposit_max_tao: env_f64("ARBOS_DEPOSIT_MAX_TAO", 25.0),
         deposit_daily_max_tao: env_f64("ARBOS_DEPOSIT_DAILY_MAX_TAO", 100.0),
         // An archive node: catching up after downtime reads blocks a pruning node has dropped.

@@ -46,6 +46,9 @@ ring = "0.17"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico", "gif", "webp"] }
 
 [dev-dependencies]
+# The keys a holder of the deposit root's phrase derives: what `wallets::derived_address` must
+# match. In the lock file already, for arbos-wallet.
+subxt-signer = { version = "0.51", default-features = false, features = ["sr25519", "subxt", "std"] }
 # The TLS server the boxd client's tests dial. Both are what reqwest already builds.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

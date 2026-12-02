@@ -32,6 +32,20 @@ CREATE TABLE IF NOT EXISTS user_wallets (
 );
 "#;
 
+/// The address of `<root>/<n>`: Substrate's soft derivation of an sr25519 key, which needs the
+/// root's public key and nothing else. So the relay can give every user a deposit address of
+/// their own while the root's secret stays offline; whoever holds it reaches the same account
+/// as `<phrase>/<n>` in any Substrate tool. `None` when `root` is not a key.
+pub fn derived_address(root: &[u8; 32], n: u64) -> Option<String> {
+    // A numeric junction's chain code: the number, little-endian, in 32 bytes.
+    let mut code = [0u8; 32];
+    code[..8].copy_from_slice(&n.to_le_bytes());
+    use schnorrkel::derive::Derivation;
+    let root = schnorrkel::PublicKey::from_bytes(root).ok()?;
+    let (child, _) = root.derived_key_simple(schnorrkel::derive::ChainCode(code), []);
+    Some(crate::chain::ss58(&child.to_bytes()))
+}
+
 /// Must match `arbos_wallet::link_message` byte for byte.
 pub fn link_message(user_id: &str, address: &str) -> String {
     format!("arbos/wallet-link/v1\nuser:{user_id}\naddress:{address}")
@@ -238,6 +252,37 @@ pub async fn user_wallet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the relay derives from the root's public key is the account its holder derives
+    /// from the secret: from a URI root and from a recovery phrase, at the ends of the range.
+    #[test]
+    fn a_derived_address_is_the_one_the_roots_holder_derives_from_the_secret() {
+        use std::str::FromStr;
+        use subxt_signer::{sr25519::Keypair, SecretUri};
+        let key = |uri: &str| {
+            Keypair::from_uri(&SecretUri::from_str(uri).unwrap())
+                .unwrap()
+                .public_key()
+                .0
+        };
+        let phrase = "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+        for root in ["//Alice", phrase] {
+            for n in [0, 1, 7, 4_294_967_296, u64::MAX] {
+                assert_eq!(
+                    derived_address(&key(root), n).unwrap(),
+                    crate::chain::ss58(&key(&format!("{root}/{n}"))),
+                    "{root}/{n}"
+                );
+            }
+        }
+        // Each user's is their own, and none is the root's.
+        let root = key(phrase);
+        assert_ne!(derived_address(&root, 1), derived_address(&root, 2));
+        assert_ne!(
+            derived_address(&root, 0).unwrap(),
+            crate::chain::ss58(&root)
+        );
+    }
 
     /// Substrate's development phrase, root sr25519 key.
     const DEV: &str = "5DfhGyQdFobKM8NsWvEeAKk5EQQgYe9AydgJ7rMB6E1EqRzV";
