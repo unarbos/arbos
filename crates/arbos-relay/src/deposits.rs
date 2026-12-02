@@ -38,7 +38,7 @@
 
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -370,10 +370,272 @@ pub async fn info(State(state): State<AppState>, principal: Principal) -> Respon
     }
 }
 
+/// Backprop's read API: every subnet's pool and name, and what a sale would pay. It feeds the
+/// deposit screen only. A deposit is worth what the chain says in the block it arrives.
+const BACKPROP: &str = "https://api.backprop.finance/api";
+
+async fn backprop(state: &AppState, path: &str) -> anyhow::Result<Value> {
+    let key = state.cfg.backprop_api_key.as_deref();
+    let key = key.ok_or_else(|| anyhow::anyhow!("no Backprop key"))?;
+    Ok(state
+        .http
+        .get(format!("{BACKPROP}{path}"))
+        .header("x-api-key", key)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
+}
+
+/// A reply kept for `ttl`, per key, so a screen that polls or a person who types does not spend
+/// Backprop's per-minute limit. Bounded: full, it is emptied.
+async fn cached<F>(key: String, ttl: Duration, fetch: F) -> anyhow::Result<Value>
+where
+    F: std::future::Future<Output = anyhow::Result<Value>>,
+{
+    type Kept = std::collections::HashMap<String, (std::time::Instant, Value)>;
+    static KEPT: std::sync::LazyLock<std::sync::Mutex<Kept>> =
+        std::sync::LazyLock::new(Default::default);
+    let kept = || KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, v)) = kept().get(&key).filter(|(at, _)| at.elapsed() < ttl) {
+        return Ok(v.clone());
+    }
+    let v = fetch.await?;
+    let mut kept = kept();
+    if kept.len() >= 2048 {
+        kept.clear();
+    }
+    kept.insert(key, (std::time::Instant::now(), v.clone()));
+    Ok(v)
+}
+
+/// The subnets a person can pay with, deepest pool first: `{netuid, name, price_tao}` from
+/// Backprop's pools and names. A subnet with no name set is "Subnet N".
+fn subnet_list(pools: &Value, names: &Value) -> Vec<Value> {
+    let name = |netuid: u64| {
+        names
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|n| n["netuid"].as_u64() == Some(netuid))
+            .and_then(|n| n["subnet_name"].as_str())
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && n.len() <= 64)
+            .map_or_else(|| format!("Subnet {netuid}"), str::to_owned)
+    };
+    let mut rows: Vec<(f64, Value)> = pools
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let netuid = p["netuid"]
+                .as_u64()
+                .filter(|n| (1..=u16::MAX as u64).contains(n))?;
+            let price = p["price_tao"]
+                .as_f64()
+                .filter(|x| x.is_finite() && *x > 0.0)?;
+            let depth = p["tao_reserve"].as_f64().unwrap_or(0.0);
+            Some((
+                depth,
+                json!({ "netuid": netuid, "name": name(netuid), "price_tao": price }),
+            ))
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+/// Backprop's sale quote as the screen's: the TAO a sale would pay, its dollars at `tao_usd`,
+/// and whether a deposit of it would be held (past 1% slippage, or above the cap).
+fn sale_quote(reply: &Value, tao_usd: Option<f64>, max_tao: f64) -> Option<Value> {
+    let tao = reply["output_amount"]
+        .as_f64()
+        .filter(|x| x.is_finite() && *x >= 0.0)?;
+    let slippage = reply["slippage_pct"].as_f64().filter(|x| x.is_finite())?;
+    Some(json!({
+        "tao": tao, "usd": tao_usd.map(|p| tao * p),
+        "held": tao == 0.0 || slippage > 1.0 || tao > max_tao,
+    }))
+}
+
+fn deposits_off() -> Response {
+    api_error(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "deposits are not enabled",
+    )
+}
+
+fn upstream_down(what: &str, error: anyhow::Error) -> Response {
+    tracing::warn!(%error, "deposits: {what}");
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "prices are not available right now",
+    )
+}
+
+/// `GET /me/credits/deposit/subnets` → `{subnets: [{netuid, name, price_tao}]}`: what stake a
+/// person can pay with. 404 when the relay takes no deposits or has no Backprop key.
+pub async fn subnets(State(state): State<AppState>, principal: Principal) -> Response {
+    if !matches!(principal, Principal::Device { .. }) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "a signed-in device is required",
+        );
+    }
+    if state.cfg.deposit_address.is_none() || state.cfg.backprop_api_key.is_none() {
+        return deposits_off();
+    }
+    let list = cached("subnets".into(), Duration::from_secs(60), async {
+        let (pools, names) = tokio::try_join!(
+            backprop(&state, "/pools"),
+            backprop(&state, "/subnets/identity")
+        )?;
+        Ok(json!(subnet_list(&pools, &names)))
+    });
+    match list.await {
+        Ok(subnets) => Json(json!({ "subnets": subnets })).into_response(),
+        Err(error) => upstream_down("subnet list", error),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoteQuery {
+    netuid: u16,
+    /// Alpha, in rao: a whole number, so the same amount is the same cache key.
+    alpha: u64,
+}
+
+/// `GET /me/credits/deposit/quote?netuid=&alpha=` → `{tao, usd, held}`: what that much stake
+/// would be credited as if it arrived now. A quote: the deposit is credited at what the chain
+/// says when its block is final. 404 as `subnets`.
+pub async fn quote(
+    State(state): State<AppState>,
+    principal: Principal,
+    Query(q): Query<QuoteQuery>,
+) -> Response {
+    if !matches!(principal, Principal::Device { .. }) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "a signed-in device is required",
+        );
+    }
+    if state.cfg.deposit_address.is_none() || state.cfg.backprop_api_key.is_none() {
+        return deposits_off();
+    }
+    // No more alpha than TAO can ever exist: Backprop's own ceiling for an amount.
+    if q.netuid == 0 || q.alpha == 0 || q.alpha > 21_000_000 * 1_000_000_000 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "netuid or alpha is out of range",
+        );
+    }
+    let path = format!(
+        "/subnets/{}/slippage?direction=alpha_to_tao&amount={}",
+        q.netuid,
+        q.alpha as f64 / 1e9
+    );
+    // One block: every device asking about the same amount shares one upstream request.
+    match cached(path.clone(), PERIOD, backprop(&state, &path)).await {
+        Ok(reply) => {
+            let usd = tao_quote(&state.http).await;
+            match sale_quote(&reply, usd, state.cfg.deposit_max_tao) {
+                Some(quote) => Json(quote).into_response(),
+                None => upstream_down("quote", anyhow::anyhow!("no amount in the reply")),
+            }
+        }
+        Err(error) => upstream_down("quote", error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::{test_support::test_state, AuthMode};
+
+    /// Live: Backprop lists subnets with names and quotes a sale.
+    /// `ARBOS_BACKPROP_API_KEY=... cargo test -p arbos-relay live_backprop -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "needs the network"]
+    async fn live_backprop_lists_subnets_and_quotes_a_sale() {
+        let mut state = test_state(AuthMode::Github);
+        let mut cfg = (*state.cfg).clone();
+        cfg.backprop_api_key = std::env::var("ARBOS_BACKPROP_API_KEY").ok();
+        state.cfg = std::sync::Arc::new(cfg);
+        let (pools, names) = tokio::try_join!(
+            backprop(&state, "/pools"),
+            backprop(&state, "/subnets/identity")
+        )
+        .unwrap();
+        let list = subnet_list(&pools, &names);
+        println!("{} subnets, deepest {}", list.len(), list[0]);
+        assert!(list.len() > 50 && list.iter().any(|s| s["netuid"] == 64));
+        let small = backprop(
+            &state,
+            "/subnets/64/slippage?direction=alpha_to_tao&amount=1",
+        )
+        .await;
+        let large = backprop(
+            &state,
+            "/subnets/64/slippage?direction=alpha_to_tao&amount=1000000",
+        )
+        .await;
+        let small = sale_quote(&small.unwrap(), Some(400.0), 1e9).unwrap();
+        println!("1 alpha on subnet 64: {small}");
+        assert_eq!(small["held"], false);
+        assert_eq!(
+            sale_quote(&large.unwrap(), None, 1e9).unwrap()["held"],
+            true
+        );
+    }
+
+    #[test]
+    fn the_subnet_list_is_deepest_first_named_and_leaves_out_root_and_dead_pools() {
+        let pools = json!([
+            {"netuid": 0, "price_tao": 1.0, "tao_reserve": 9e9},
+            {"netuid": 1, "price_tao": 0.005, "tao_reserve": 10.0},
+            {"netuid": 64, "price_tao": 0.058, "tao_reserve": 500.0},
+            {"netuid": 7, "price_tao": 0.0, "tao_reserve": 900.0},
+        ]);
+        let names =
+            json!([{"netuid": 64, "subnet_name": " Chutes "}, {"netuid": 1, "subnet_name": ""}]);
+        assert_eq!(
+            subnet_list(&pools, &names),
+            [
+                json!({"netuid": 64, "name": "Chutes", "price_tao": 0.058}),
+                json!({"netuid": 1, "name": "Subnet 1", "price_tao": 0.005}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_quote_is_held_past_one_percent_slippage_or_above_the_cap() {
+        let reply = |tao: f64, slip: f64| json!({"output_amount": tao, "slippage_pct": slip});
+        assert_eq!(
+            sale_quote(&reply(2.0, 0.08), Some(200.0), 25.0),
+            Some(json!({"tao": 2.0, "usd": 400.0, "held": false}))
+        );
+        assert_eq!(
+            sale_quote(&reply(2.0, 1.01), None, 25.0).unwrap()["held"],
+            true
+        );
+        assert_eq!(
+            sale_quote(&reply(25.1, 0.5), None, 25.0).unwrap()["held"],
+            true
+        );
+        assert_eq!(
+            sale_quote(&reply(0.0, 0.0), None, 25.0).unwrap()["held"],
+            true
+        );
+        assert_eq!(sale_quote(&json!({"detail": "nope"}), None, 25.0), None);
+    }
 
     const ALICE: &str = "5DfhGyQdFobKM8NsWvEeAKk5EQQgYe9AydgJ7rMB6E1EqRzV";
 
@@ -397,7 +659,7 @@ mod tests {
     }
 
     /// Live: one read of Finney stores the head block and moves the cursor.
-    /// `ARBOS_CHAIN_RPC=https://archive.sub.latent.to cargo test -p arbos-relay live_ -- --ignored`
+    /// `ARBOS_CHAIN_RPC=https://archive.chain.opentensor.ai cargo test -p arbos-relay live_ -- --ignored`
     #[tokio::test]
     #[ignore = "needs the network"]
     async fn live_a_tick_reads_the_head_and_a_price_is_sane() {

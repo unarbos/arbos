@@ -348,7 +348,8 @@ async fn main() -> anyhow::Result<()> {
         deposit_daily_max_tao: env_f64("ARBOS_DEPOSIT_DAILY_MAX_TAO", 100.0),
         // An archive node: catching up after downtime reads blocks a pruning node has dropped.
         chain_rpc: env_nonempty("ARBOS_CHAIN_RPC")
-            .unwrap_or_else(|| "https://archive.sub.latent.to".to_owned()),
+            .unwrap_or_else(|| "https://archive.chain.opentensor.ai".to_owned()),
+        backprop_api_key: env_nonempty("ARBOS_BACKPROP_API_KEY"),
         default_grant_usd: env_f64("ARBOS_DEFAULT_GRANT_USD", 100.0),
         default_account_limit: credits::SpendLimit::from_env("ARBOS_DEFAULT_DAILY_CAP_USD"),
         global_daily_cap_usd: env_f64("ARBOS_GLOBAL_DAILY_CAP_USD", 500.0),
@@ -752,6 +753,8 @@ fn app(state: AppState) -> Router {
         .route("/users/{id}", get(people::user_profile))
         .route("/users/{id}/wallet", get(wallets::user_wallet))
         .route("/me/credits/deposit", get(deposits::info))
+        .route("/me/credits/deposit/subnets", get(deposits::subnets))
+        .route("/me/credits/deposit/quote", get(deposits::quote))
         .route(
             "/me/wallet",
             put(wallets::put_wallet).delete(wallets::delete_wallet),

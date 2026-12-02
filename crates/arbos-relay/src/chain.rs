@@ -448,7 +448,7 @@ mod tests {
     }
 
     /// Live: recent finalized Finney blocks decode, and hold TAO transfers.
-    /// `ARBOS_CHAIN_RPC=https://archive.sub.latent.to cargo test -p arbos-relay live_ -- --ignored --nocapture`
+    /// `ARBOS_CHAIN_RPC=https://archive.chain.opentensor.ai cargo test -p arbos-relay live_ -- --ignored --nocapture`
     #[tokio::test]
     #[ignore = "needs the network"]
     async fn live_recent_blocks_decode() {

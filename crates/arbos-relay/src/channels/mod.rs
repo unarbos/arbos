@@ -816,6 +816,7 @@ mod tests {
             deposit_max_tao: 25.0,
             deposit_daily_max_tao: 100.0,
             chain_rpc: String::new(),
+            backprop_api_key: None,
             default_grant_usd: 100.0,
             default_account_limit: crate::credits::SpendLimit::Unlimited,
             global_daily_cap_usd: 500.0,
