@@ -82,6 +82,17 @@ final class DepositInfoTests: XCTestCase {
         XCTAssertEqual(try decode(#"{"tao":30,"usd":null,"held":true}"#), DepositQuote(tao: 30, usd: nil, held: true))
     }
 
+    func testAnAddressOfOnesOwnNeedsNoLinkedWalletAndSaysSendFromAnywhere() throws {
+        let own = try JSONDecoder().decode(DepositInfo.self, from: Data(#"{"address":"5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY","personal":true,"linked":null,"deposits":[],"tao_usd":null}"#.utf8))
+        XCTAssertTrue(own.canReceive)
+        XCTAssertEqual(DepositSend.how(.tao, own), "This address is yours: send from any wallet or exchange.")
+        XCTAssertTrue(DepositSend.how(.alpha(.init(netuid: 64, name: "Chutes", priceTao: 0.05)), own).hasSuffix("Use Transfer Stake: unstaking first would send TAO."))
+        // An older relay's reply has no `personal`: the shared address, by linked sender.
+        let shared = try info("[]")
+        XCTAssertNil(shared.personal)
+        XCTAssertFalse(shared.canReceive)
+    }
+
     func testTheKeypadTypesAnAmountARaoCanHold() {
         let typed = { (keys: String) in keys.reduce("") { DepositKeypad.press(String($1), on: $0) } }
         XCTAssertEqual(typed("1.5"), "1.5")
