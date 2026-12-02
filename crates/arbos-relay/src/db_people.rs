@@ -988,6 +988,17 @@ impl Db {
         })
     }
 
+    /// Whether anyone took an invite into this DM: they asked to be in it.
+    pub fn invite_accepted_into(&self, chat_id: &str) -> Result<bool> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM invites WHERE target_kind = 'dm' AND target_id = ?1 AND accepted_at IS NOT NULL)",
+                params![chat_id],
+                |r| r.get(0),
+            )
+        })
+    }
+
     /// An open invite for this target and login, to hand back the same link twice.
     pub fn open_invite_for(
         &self,
