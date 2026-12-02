@@ -765,6 +765,9 @@ impl Db {
         c.execute_batch(crate::pins::PINS_SCHEMA)?;
         c.execute_batch(crate::wallets::WALLETS_SCHEMA)?;
         c.execute_batch(crate::deposits::DEPOSITS_SCHEMA)?;
+        // Stake deposits (additive): the subnet and the alpha of a deposit that was not TAO.
+        let _ = c.execute("ALTER TABLE chain_deposits ADD COLUMN netuid INTEGER", []);
+        let _ = c.execute("ALTER TABLE chain_deposits ADD COLUMN alpha INTEGER", []);
         c.execute_batch(crate::agent_messages::SCHEMA)?;
         crate::db_secrets::migrate_secrets(&c);
         crate::shell_grants::ensure_schema(&c);
