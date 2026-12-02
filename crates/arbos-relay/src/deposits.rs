@@ -10,11 +10,13 @@
 //!   2. a stored deposit whose sender is linked to a user is credited: the deposit row is
 //!      marked and the `deposit` ledger row written in one transaction, at TAO's USD price then.
 //!
-//! With `ARBOS_DEPOSIT_ROOT` set, each user has a deposit address of their own, derived from
-//! that root's public key (`wallets::derived_address`): what arrives there is theirs, whoever
-//! sent it, an exchange included. The root's secret is never on the relay; its holder reaches
-//! user number `n`'s funds as `<phrase>/<n>` and moves them on. The treasury address still
-//! takes deposits the old way, told apart by their sender:
+//! With `ARBOS_DEPOSIT_ROOT` set, each user has a deposit address of their own, soft-derived
+//! from that root's public key: `<root>/arbos/deposit/<user id>` (`wallets::deposit_address`).
+//! What arrives there is theirs, whoever sent it, an exchange included. The root's secret is
+//! never on the relay; its holder reaches a user's funds as `<phrase>/arbos/deposit/<user id>`
+//! and moves them on. Credits come only from what the chain says arrived, never from an amount
+//! a client names. The treasury address still takes deposits the old way, told apart by their
+//! sender:
 //!
 //! A deposit from an address nobody has linked waits, and is credited when its holder links it.
 //! Two users who both proved the same address: the one who linked it first is paid.
@@ -66,9 +68,10 @@ CREATE TABLE IF NOT EXISTS chain_deposits (
   netuid INTEGER, alpha INTEGER, payee TEXT,
   PRIMARY KEY (block_hash, event_index)
 );
--- A user's own deposit address, `<root>/<n>`. `n` is never reused: it is the path to the money.
+-- A user's own deposit address, `<root>/arbos/deposit/<user id>`: kept so the watcher can tell
+-- whose an address paid in a block is. Lost, it is made again from the user IDs.
 CREATE TABLE IF NOT EXISTS deposit_addresses (
-  n INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL UNIQUE, address TEXT NOT NULL UNIQUE
+  user_id TEXT PRIMARY KEY, address TEXT NOT NULL UNIQUE
 );
 CREATE INDEX IF NOT EXISTS chain_deposits_pending ON chain_deposits(from_address) WHERE credited_at IS NULL;
 CREATE INDEX IF NOT EXISTS chain_deposits_user ON chain_deposits(user_id);
@@ -93,37 +96,18 @@ const PAYEE: &str =
                       ORDER BY w.linked_at, w.user_id LIMIT 1))";
 
 impl crate::db::Db {
-    /// `user_id`'s own deposit address under `root`, made the first time it is asked for.
+    /// `user_id`'s own deposit address under `root`, kept the first time it is asked for.
     fn deposit_address(&self, user_id: &str, root: &[u8; 32]) -> anyhow::Result<String> {
+        let address = crate::wallets::deposit_address(root, user_id)
+            .ok_or_else(|| anyhow::anyhow!("no deposit address for {user_id}"))?;
         self.with(|c| {
-            let tx =
-                rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
-            let known = tx
-                .query_row(
-                    "SELECT address FROM deposit_addresses WHERE user_id = ?1",
-                    params![user_id],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?;
-            if let Some(address) = known {
-                return Ok(address);
-            }
-            // The row first, for its number; the address needs the number.
-            tx.execute(
-                "INSERT INTO deposit_addresses(user_id, address) VALUES (?1, 'pending:' || ?1)",
-                params![user_id],
+            c.execute(
+                "INSERT OR IGNORE INTO deposit_addresses(user_id, address) VALUES (?1, ?2)",
+                params![user_id, address],
             )?;
-            let n = tx.last_insert_rowid();
-            // `main` refuses to start on a root that is not a key, so this is a root that is.
-            let address = crate::wallets::derived_address(root, n as u64)
-                .ok_or(rusqlite::Error::InvalidQuery)?;
-            tx.execute(
-                "UPDATE deposit_addresses SET address = ?2 WHERE n = ?1",
-                params![n, address],
-            )?;
-            tx.commit()?;
-            Ok(address)
-        })
+            Ok(())
+        })?;
+        Ok(address)
     }
 
     /// The user whose own deposit address `address` is.
@@ -865,7 +849,10 @@ mod tests {
         assert_eq!(db.deposit_address("gh_1", &root).unwrap(), mine);
         let theirs = db.deposit_address("gh_2", &root).unwrap();
         assert_ne!(mine, theirs);
-        assert_eq!(mine, crate::wallets::derived_address(&root, 1).unwrap());
+        assert_eq!(
+            mine,
+            crate::wallets::deposit_address(&root, "gh_1").unwrap()
+        );
         assert_eq!(db.deposit_owner(&mine).unwrap().as_deref(), Some("gh_1"));
         assert_eq!(db.deposit_owner(ALICE).unwrap(), None);
 

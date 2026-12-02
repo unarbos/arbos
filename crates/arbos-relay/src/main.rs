@@ -256,7 +256,7 @@ async fn main() -> anyhow::Result<()> {
     let deposit_root = env_nonempty("ARBOS_DEPOSIT_ROOT");
     if let Some(a) = &deposit_root {
         anyhow::ensure!(
-            wallets::public_key(a).is_some_and(|k| wallets::derived_address(&k, 0).is_some()),
+            wallets::public_key(a).is_some_and(|k| wallets::deposit_address(&k, "check").is_some()),
             "ARBOS_DEPOSIT_ROOT is not a Bittensor sr25519 address"
         );
     }

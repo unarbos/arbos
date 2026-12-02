@@ -124,7 +124,7 @@ pub struct Config {
     /// takes no deposits (`deposits.rs`).
     pub deposit_address: Option<String>,
     /// The address every user's own deposit address is derived from (`ARBOS_DEPOSIT_ROOT`):
-    /// user number `n` is sent `<root>/<n>`, worked out from this public key. Its secret is
+    /// a user is sent `<root>/arbos/deposit/<user id>`, worked out from this public key. Its secret is
     /// never here. Set, a deposit is credited by where it arrived, whoever sent it.
     pub deposit_root: Option<String>,
     /// A deposit above this many TAO is held for a person, never credited by the watcher
