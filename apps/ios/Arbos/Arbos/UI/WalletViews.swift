@@ -581,7 +581,8 @@ private struct DepositBadge: View {
             .font(.system(size: text.count > 2 ? 12 : 15, weight: .semibold, design: .rounded))
             .foregroundStyle(theme.text)
             .frame(width: 36, height: 36)
-            .background(Circle().fill(theme.field))
+            // A badge on a card row, not a control: the page colour, so it reads against the card.
+            .background(Circle().fill(theme.bg))
     }
 }
 
