@@ -27,7 +27,8 @@ use crate::state::AppState;
 
 pub const WALLETS_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS user_wallets (
-  user_id TEXT PRIMARY KEY, address TEXT NOT NULL, linked_at INTEGER NOT NULL
+  user_id TEXT PRIMARY KEY, address TEXT NOT NULL, linked_at INTEGER NOT NULL,
+  visible INTEGER NOT NULL DEFAULT 0
 );
 "#;
 
@@ -76,6 +77,30 @@ impl crate::db::Db {
         self.with(|c| {
             c.query_row(
                 "SELECT address FROM user_wallets WHERE user_id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+    }
+
+    /// May a direct chat partner be told `user_id`'s linked address? Off unless they said so:
+    /// a wallet linked to pay for credits is nobody else's business.
+    pub fn show_wallet(&self, user_id: &str, visible: bool) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE user_wallets SET visible = ?2 WHERE user_id = ?1",
+                params![user_id, visible],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The linked address, when its holder lets chat partners see it.
+    fn visible_wallet(&self, user_id: &str) -> anyhow::Result<Option<String>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT address FROM user_wallets WHERE user_id = ?1 AND visible",
                 params![user_id],
                 |r| r.get(0),
             )
@@ -132,10 +157,14 @@ const LOOKUPS_PER_MIN: i64 = 30;
 pub struct PutWalletBody {
     pub address: String,
     pub proof: String,
+    /// Let people this user has a direct chat with see the address (to pay them by handle).
+    /// Left out, it is private: a link made to pay for credits shows the address to nobody.
+    #[serde(default)]
+    pub visible: bool,
 }
 
-/// `PUT /me/wallet {address, proof}` → `{address}`. A proof that does not verify → 400
-/// `bad_proof`, nothing changes.
+/// `PUT /me/wallet {address, proof, visible?}` → `{address}`. A proof that does not verify →
+/// 400 `bad_proof`, nothing changes.
 pub async fn put_wallet(
     State(state): State<AppState>,
     principal: Principal,
@@ -152,7 +181,11 @@ pub async fn put_wallet(
             "that address did not sign this link",
         );
     }
-    match state.db.set_wallet(&me, Some(&b.address)) {
+    let linked = state
+        .db
+        .set_wallet(&me, Some(&b.address))
+        .and_then(|()| state.db.show_wallet(&me, b.visible));
+    match linked {
         Ok(()) => Json(json!({ "address": b.address })).into_response(),
         Err(e) => internal(e),
     }
@@ -170,9 +203,9 @@ pub async fn delete_wallet(State(state): State<AppState>, principal: Principal) 
     }
 }
 
-/// `GET /users/{id}/wallet` → `{address}` for someone the caller has a direct chat with. One
-/// 404 covers everything else — no such user, no chat, a block either way, nothing linked — so
-/// the answer says nothing about which.
+/// `GET /users/{id}/wallet` → `{address}` for someone the caller has a direct chat with, who
+/// linked it to be seen. One 404 covers everything else — no such user, no chat, a block either
+/// way, nothing linked, a private link — so the answer says nothing about which.
 pub async fn user_wallet(
     State(state): State<AppState>,
     principal: Principal,
@@ -193,7 +226,7 @@ pub async fn user_wallet(
         if state.db.dm_between(&me, &id)?.is_none() || state.db.blocked_either_way(&me, &id)? {
             return Ok(None);
         }
-        state.db.wallet(&id)
+        state.db.visible_wallet(&id)
     })();
     match address {
         Ok(Some(address)) => Json(json!({ "address": address })).into_response(),
@@ -264,11 +297,17 @@ mod tests {
         };
         assert_eq!(ask().await, StatusCode::NOT_FOUND, "strangers");
         dm(&state, &alice, &bob);
+        assert_eq!(ask().await, StatusCode::NOT_FOUND, "a private link");
+        state.db.show_wallet(&alice, true).unwrap();
         assert_eq!(ask().await, StatusCode::OK);
+        // Linking again without asking to be seen makes it private again.
+        state.db.show_wallet(&alice, false).unwrap();
+        assert_eq!(ask().await, StatusCode::NOT_FOUND, "private again");
+        state.db.show_wallet(&alice, true).unwrap();
         state.db.block(&alice, &bob).unwrap();
         assert_eq!(ask().await, StatusCode::NOT_FOUND, "blocked");
         state.db.unblock(&alice, &bob).unwrap();
-        for _ in 3..LOOKUPS_PER_MIN {
+        for _ in 5..LOOKUPS_PER_MIN {
             assert_eq!(ask().await, StatusCode::OK);
         }
         assert_eq!(ask().await, StatusCode::TOO_MANY_REQUESTS);

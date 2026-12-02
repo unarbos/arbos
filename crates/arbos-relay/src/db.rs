@@ -764,6 +764,11 @@ impl Db {
         c.execute_batch(crate::db_secrets::SECRETS_SCHEMA)?;
         c.execute_batch(crate::pins::PINS_SCHEMA)?;
         c.execute_batch(crate::wallets::WALLETS_SCHEMA)?;
+        // Additive: links made before this were shown to chat partners; none is now.
+        let _ = c.execute(
+            "ALTER TABLE user_wallets ADD COLUMN visible INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         c.execute_batch(crate::deposits::DEPOSITS_SCHEMA)?;
         // Stake deposits (additive): the subnet and the alpha of a deposit that was not TAO.
         let _ = c.execute("ALTER TABLE chain_deposits ADD COLUMN netuid INTEGER", []);
