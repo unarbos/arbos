@@ -142,6 +142,10 @@ struct DepositPage: View {
     @State private var depositsBefore = 0
     /// Rig (`ARBOS_DEPOSIT=credited`): the send screen shows a credited deposit.
     @State private var rigCredited = false
+    /// The button reads Done: only once the wave's front has crossed the screen, so the word
+    /// does not change under the finger while the wave is still leaving it.
+    @State private var arrivedAtSend = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Where the wave leaves from: the button, and where on it the finger was.
     @State private var button = CGRect.zero
     @State private var touch: CGPoint?
@@ -216,6 +220,15 @@ struct DepositPage: View {
         .task {
             subnets = (try? await model.loadDepositSubnets()) ?? []
             rig()
+        }
+        // Back to Continue at once on the way back; on to Done when the front has settled
+        // (`travel * 0.6`, as the kit times it), or after the crossfade under Reduce Motion.
+        .task(id: sendingSince) {
+            guard sendingSince != nil else { arrivedAtSend = false; return }
+            let crossing = reduceMotion ? 0.3 : Self.wave.anticipation + Self.wave.travel * 0.6
+            try? await Task.sleep(for: .seconds(DebugHooks.deposit == nil ? crossing : 0))
+            guard !Task.isCancelled else { return }
+            arrivedAtSend = true
         }
         // The quote for stake: asked for once the typing pauses, dropped when the amount changes.
         .task(id: [asset.name, amount]) {
@@ -373,7 +386,8 @@ struct DepositPage: View {
         let ready = sending || info.linked == nil || units != nil
         return Button {
             if sending {
-                dismiss()
+                // Mid-wave the button is still Continue, already pressed: a second tap is nothing.
+                if arrivedAtSend { dismiss() }
             } else if info.linked == nil {
                 showWallet = true
             } else {
@@ -382,8 +396,10 @@ struct DepositPage: View {
                 sendingSince = Date()
             }
         } label: {
-            Text(sending ? "Done" : info.linked == nil ? "Link a wallet" : "Continue")
+            Text(arrivedAtSend ? "Done" : info.linked == nil ? "Link a wallet" : "Continue")
                 .font(theme.font(Theme.body, weight: .semibold))
+                .contentTransition(.opacity)
+                .animation(.easeInOut(duration: 0.25), value: arrivedAtSend)
                 .foregroundStyle(ready ? theme.bg : theme.muted)
                 .frame(maxWidth: .infinity, minHeight: 54)
                 .background(Capsule().fill(ready ? theme.text : theme.card))
