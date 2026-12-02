@@ -82,6 +82,18 @@ final class DepositInfoTests: XCTestCase {
         XCTAssertEqual(try decode(#"{"tao":30,"usd":null,"held":true}"#), DepositQuote(tao: 30, usd: nil, held: true))
     }
 
+    func testTheKeypadTypesAnAmountARaoCanHold() {
+        let typed = { (keys: String) in keys.reduce("") { DepositKeypad.press(String($1), on: $0) } }
+        XCTAssertEqual(typed("1.5"), "1.5")
+        XCTAssertEqual(typed(".5"), "0.5")
+        XCTAssertEqual(typed("007"), "7")
+        XCTAssertEqual(typed("1..2.3"), "1.23")
+        XCTAssertEqual(typed("12⌫⌫⌫"), "")
+        // Nine decimals and no more: a tenth digit would be less than a rao.
+        XCTAssertEqual(typed("0.1234567891"), "0.123456789")
+        XCTAssertEqual(typed("1234567890123"), "123456789012")
+    }
+
     func testUnlinkingAsksFirstAndSaysWhatStops() {
         let spec = DepositPage.unlinkConfirm
         XCTAssertEqual(spec.buttons, ["Unlink", "Cancel"])

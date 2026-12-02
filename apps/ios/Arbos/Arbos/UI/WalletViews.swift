@@ -7,6 +7,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import ArbosFFI
+import DistortionWavesKit
 
 // MARK: Settings → Wallet
 
@@ -120,12 +121,14 @@ struct WalletPage: View {
 // MARK: Settings → Credits → Add credits
 
 /// Pay for credits with TAO or a subnet's stake (`crates/arbos-relay/src/deposits.rs`): what to
-/// pay with, how much, what it buys, then where to send it. Credits are added once the network
-/// has finalized the deposit, to whoever linked the wallet it came from.
+/// pay with and how much, on a keypad, with what it buys; Continue carries that screen into
+/// where to send it. Credits are added once the network has finalized the deposit, to whoever
+/// linked the wallet it came from.
 /// Nothing here sends anything: the app moves none while `Wallet.chequesEnabled` is off.
 struct DepositPage: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.theme) private var theme
+    @Environment(\.dismiss) private var dismiss
     /// What the Credits page already loaded; nil loads here.
     @State var info: DepositInfo?
     @State private var subnets: [DepositSubnet] = []
@@ -133,62 +136,82 @@ struct DepositPage: View {
     @State private var amount = ""
     @State private var quote: DepositQuote?
     @State private var picking = false
-    /// The send sheet: open since when, and how many deposits there were then.
+    @State private var showWallet = false
+    /// The send screen: up since when, and how many deposits there were then.
     @State private var sendingSince: Date?
     @State private var depositsBefore = 0
-    /// Rig (`ARBOS_DEPOSIT=credited`): the send sheet shows a credited deposit.
+    /// Rig (`ARBOS_DEPOSIT=credited`): the send screen shows a credited deposit.
     @State private var rigCredited = false
-    @State private var linking = false
-    @State private var confirmUnlink = false
+    /// Where the wave leaves from: the button, and where on it the finger was.
+    @State private var button = CGRect.zero
+    @State private var touch: CGPoint?
     @State private var error: UserError?
     @State private var errorDetailsOpen = false
-    @FocusState private var typing: Bool
 
     static let unlinkConfirm = ConfirmSpec(
         title: "Unlink this wallet?",
         message: "Deposits sent from it will no longer be credited to you.",
         action: "Unlink")
 
+    /// The wave from Continue: the kit's vertical wave, quicker (a step on, not a payment
+    /// leaving), in the screen's own corners.
+    static let wave: DistortionWaveStyle = {
+        var style = DistortionWaveStyle(type: .vertical)
+        style.anticipation = 0.28
+        style.travel = 1.25
+        style.cornerRadius = 55
+        return style
+    }()
+
     /// The amount typed, in 1e-9 of the asset; nil until it is a positive number.
     private var units: Int64? {
-        (try? walletParseTao(amount: amount.replacingOccurrences(of: ",", with: "."))).flatMap { Int64($0) }.flatMap { $0 > 0 ? $0 : nil }
+        (try? walletParseTao(amount: amount)).flatMap { Int64($0) }.flatMap { $0 > 0 ? $0 : nil }
     }
 
     var body: some View {
-        SettingsPage(title: "Add credits") {
-            if let error {
-                ErrorNote(id: "deposit-error", error: error, detailsOpen: $errorDetailsOpen, onTryAgain: { Task { await load() } })
-            }
-            if let info {
-                entry(info)
-                wallet(info)
-                if !info.deposits.isEmpty {
-                    SettingsGroup(header: "Recent") {
-                        ForEach(Array(info.deposits.enumerated()), id: \.offset) { _, deposit in
-                            PaneRow(title: deposit.sent, subtitle: deposit.status.rawValue, value: deposit.usd.map(DepositInfo.dollars))
-                                .accessibilityElement(children: .combine)
-                        }
+        GeometryReader { screen in
+            let insets = screen.safeAreaInsets
+            ZStack(alignment: .top) {
+                theme.bg
+                if let info {
+                    // Both sides opaque and free of UIKit-backed views, which a shader cannot draw.
+                    DistortionWave(isRevealed: sendingSince != nil, source: button, focus: touch, style: Self.wave,
+                                   scrub: DebugHooks.depositWave) {
+                        entry(info)
+                            .padding(.top, insets.top + 64)
+                            .padding(.bottom, insets.bottom + 84)
+                            .background(theme.bg)
+                    } revealed: {
+                        DepositSend(info: info, asset: asset, amount: units.map(DepositInfo.amount(rao:)) ?? "0", worth: worth(info),
+                                    arrived: rigCredited ? info.deposits.first { $0.status == .credited }
+                                        : info.deposits.count > depositsBefore ? info.deposits.first : nil)
+                            .padding(.top, insets.top + 64)
+                            .padding(.bottom, insets.bottom + 84)
+                            .background(theme.bg)
                     }
-                    .accessibilityIdentifier("deposit-list")
-                    // `ARBOS_SETTINGS_SCROLL=deposits` lands here (rig).
-                    .id("deposits")
+                    action(info)
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, insets.bottom + 12)
+                        .frame(maxHeight: .infinity, alignment: .bottom)
+                } else if let error {
+                    ErrorNote(id: "deposit-error", error: error, detailsOpen: $errorDetailsOpen, onTryAgain: { Task { await load() } })
+                        .padding(.horizontal, PaneKit.inset)
+                        .padding(.top, insets.top + 82)
+                } else {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-            } else if error == nil {
-                ProgressView().frame(maxWidth: .infinity).padding(.top, 80)
+                header.padding(.top, insets.top)
             }
+            .ignoresSafeArea()
         }
-        .scrollDismissesKeyboard(.interactively)
-        .confirm(Self.unlinkConfirm, isPresented: $confirmUnlink, perform: unlink)
+        .toolbar(.hidden, for: .navigationBar)
+        .navigationBarBackButtonHidden(true)
+        .backSwipeToPop()
         .sheet(isPresented: $picking) {
             DepositAssetSheet(subnets: subnets, asset: $asset).environment(\.theme, theme)
         }
-        .sheet(isPresented: Binding(get: { sendingSince != nil }, set: { if !$0 { sendingSince = nil } })) {
-            if let info {
-                DepositSendSheet(info: info, asset: asset, amount: units.map(DepositInfo.amount(rao:)) ?? "0", worth: worth(info),
-                                 arrived: rigCredited ? info.deposits.first { $0.status == .credited }
-                                     : info.deposits.count > depositsBefore ? info.deposits.first : nil)
-                    .environment(\.theme, theme)
-            }
+        .navigationDestination(isPresented: $showWallet) {
+            DepositWalletPage(info: $info, reload: load)
         }
         .task {
             subnets = (try? await model.loadDepositSubnets()) ?? []
@@ -202,7 +225,7 @@ struct DepositPage: View {
             guard !Task.isCancelled else { return }
             quote = try? await model.depositQuote(subnet, alpha: units)
         }
-        // The poll: restarted when the send sheet opens or a deposit starts or stops waiting,
+        // The poll: restarted when the send screen opens or a deposit starts or stops waiting,
         // and cancelled by SwiftUI the moment the page leaves the screen.
         .task(id: [sendingSince?.timeIntervalSince1970 ?? 0, info?.deposits.contains { $0.status == .waiting } == true ? 1 : 0]) {
             if info == nil { await load() }
@@ -214,15 +237,49 @@ struct DepositPage: View {
         }
     }
 
+    /// Back (to the amount from the send screen, else out), the title, and the wallet and
+    /// past deposits behind a clock. Over the wave, not in it: glass cannot go through a shader.
+    private var header: some View {
+        HStack {
+            Button {
+                if sendingSince != nil { sendingSince = nil } else { dismiss() }
+            } label: {
+                GlassCircle {
+                    Image(systemName: "chevron.left").font(.system(size: 17, weight: .semibold)).foregroundStyle(theme.text)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Back")
+            Spacer()
+            Button { showWallet = true } label: {
+                GlassCircle {
+                    Image(systemName: "clock").font(.system(size: 16, weight: .medium)).foregroundStyle(theme.text)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Wallet and past deposits")
+            .accessibilityIdentifier("deposit-wallet")
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 16)
+        .overlay {
+            Text("Add credits")
+                .font(.system(size: Theme.body, weight: .semibold))
+                .foregroundStyle(theme.text)
+                .padding(.top, 16)
+        }
+    }
+
     /// Rig: land in the state `ARBOS_DEPOSIT` names (a shot of each step).
     private func rig() {
         guard let state = DebugHooks.deposit else { return }
         if state == "tao" { amount = "1.5" }
-        if ["alpha", "send", "arrived"].contains(state), let subnet = subnets.first {
+        if ["alpha", "send", "arrived", "credited"].contains(state), let subnet = subnets.first {
             asset = .alpha(subnet)
             amount = "40"
         }
         if state == "pick" { picking = true }
+        if state == "wallet" { showWallet = true }
         if ["send", "arrived", "credited"].contains(state) {
             depositsBefore = state == "send" ? .max : 0
             rigCredited = state == "credited"
@@ -243,10 +300,10 @@ struct DepositPage: View {
         }
     }
 
-    /// What to pay with, the amount, what it buys, and the way on. No card: the number is the page.
+    /// What to pay with, the amount and what it buys, over the keypad. The number is the page.
     private func entry(_ info: DepositInfo) -> some View {
         VStack(spacing: 0) {
-            Button { typing = false; picking = true } label: {
+            Button { picking = true } label: {
                 HStack(spacing: 6) {
                     Text(asset.name)
                     if case .alpha(let subnet) = asset {
@@ -265,28 +322,26 @@ struct DepositPage: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Pay with \(asset.name)")
             .accessibilityIdentifier("deposit-asset")
+            .padding(.top, 12)
+
+            Spacer(minLength: 12)
 
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                TextField("0", text: $amount)
-                    .keyboardType(.decimalPad)
-                    .focused($typing)
-                    .multilineTextAlignment(.center)
-                    .fixedSize()
-                    .foregroundStyle(theme.text)
-                    .accessibilityLabel("Amount in \(asset == .tao ? "TAO" : "alpha")")
-                    .accessibilityIdentifier("deposit-amount")
+                Text(amount.isEmpty ? "0" : amount)
+                    .font(.system(size: amount.count > 7 ? 44 : 64, weight: .semibold, design: .rounded))
+                    .foregroundStyle(amount.isEmpty ? theme.muted : theme.text)
+                    .contentTransition(.numericText())
                 // The unit, half the number's size, as a currency sign sits by a price.
                 Text(asset.symbol)
                     .font(.system(size: amount.count > 7 ? 22 : 30, weight: .medium, design: .rounded))
                     .foregroundStyle(theme.muted)
             }
-            // Twelve characters fit at the smaller size on the narrowest iPhone.
-            .font(.system(size: amount.count > 7 ? 40 : 60, weight: .semibold, design: .rounded))
-            .onChange(of: amount) { _, typed in if typed.count > 12 { amount = String(typed.prefix(12)) } }
-            .frame(maxWidth: .infinity, minHeight: 76)
-            .contentShape(Rectangle())
-            .onTapGesture { typing = true }
-            .padding(.top, 28)
+            .lineLimit(1)
+            .animation(.snappy(duration: 0.2), value: amount)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Amount")
+            .accessibilityValue("\(amount.isEmpty ? "0" : amount) \(asset == .tao ? "TAO" : "alpha")")
+            .accessibilityIdentifier("deposit-amount")
 
             Text(worth(info))
                 .font(theme.font(Theme.body))
@@ -296,62 +351,50 @@ struct DepositPage: View {
                 .padding(.top, 6)
                 .accessibilityIdentifier("deposit-worth")
 
-            if quote?.held == true {
-                Text("A deposit this large is reviewed by a person before credits are added.")
-                    .font(theme.font(Theme.tiny))
-                    .foregroundStyle(theme.muted)
-                    .multilineTextAlignment(.center)
-                    .padding(.top, 10)
-            }
+            Text("A deposit this large is reviewed by a person before credits are added.")
+                .font(theme.font(Theme.tiny))
+                .foregroundStyle(theme.muted)
+                .multilineTextAlignment(.center)
+                .padding(.top, 10)
+                .opacity(quote?.held == true ? 1 : 0)
 
-            let ready = units != nil && info.linked != nil
-            Button {
-                typing = false
-                depositsBefore = info.deposits.count
-                sendingSince = Date()
-            } label: {
-                Text("Continue")
-                    .font(theme.font(Theme.body, weight: .semibold))
-                    .foregroundStyle(ready ? theme.bg : theme.muted)
-                    .frame(maxWidth: .infinity, minHeight: 52)
-                    .background(Capsule().fill(ready ? theme.text : theme.card))
-                    .contentShape(Capsule())
-                    .animation(.snappy, value: ready)
-            }
-            .buttonStyle(.plain)
-            .disabled(!ready)
-            .padding(.top, 28)
-            .accessibilityIdentifier("deposit-continue")
+            Spacer(minLength: 12)
 
-            if info.linked == nil {
-                Text("Link a wallet below to continue.")
-                    .font(theme.font(Theme.tiny))
-                    .foregroundStyle(theme.muted)
-                    .padding(.top, 10)
-            }
+            DepositKeypad(amount: $amount)
         }
         .padding(.horizontal, 20)
-        .padding(.top, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    @ViewBuilder private func wallet(_ info: DepositInfo) -> some View {
-        let exchange = "A deposit sent from an exchange can't be credited automatically."
-        if let linked = info.linked {
-            SettingsGroup(footer: "Send from this wallet and the deposit is credited to you. \(exchange)") {
-                SettingsValueRow("Linked wallet", value: WalletPage.short(linked))
-                SettingsActionRow(title: linking ? "Unlinking…" : "Unlink wallet", destructive: true, disabled: linking) { confirmUnlink = true }
-                    .accessibilityIdentifier("deposit-unlink")
+    /// The one button: Continue from the amount, Done on the send screen; before a wallet is
+    /// linked it leads there. It sits over the wave, which leaves from it.
+    private func action(_ info: DepositInfo) -> some View {
+        let sending = sendingSince != nil
+        let ready = sending || info.linked == nil || units != nil
+        return Button {
+            if sending {
+                dismiss()
+            } else if info.linked == nil {
+                showWallet = true
+            } else {
+                Haptics.send()
+                depositsBefore = info.deposits.count
+                sendingSince = Date()
             }
-        } else {
-            SettingsGroup(footer: "A deposit is credited to whoever linked the wallet it was sent from, so link yours before you send. \(exchange)") {
-                if model.walletPhrase != nil {
-                    SettingsActionRow(title: linking ? "Linking…" : "Link my Arbos wallet", disabled: linking, action: link)
-                        .accessibilityIdentifier("deposit-link")
-                } else {
-                    SettingsActionRow(title: "Enter recovery phrase") { model.walletPrompt = .restore }
-                }
-            }
+        } label: {
+            Text(sending ? "Done" : info.linked == nil ? "Link a wallet" : "Continue")
+                .font(theme.font(Theme.body, weight: .semibold))
+                .foregroundStyle(ready ? theme.bg : theme.muted)
+                .frame(maxWidth: .infinity, minHeight: 54)
+                .background(Capsule().fill(ready ? theme.text : theme.card))
+                .contentShape(Capsule())
+                .animation(.snappy, value: ready)
         }
+        .buttonStyle(.plain)
+        .disabled(!ready)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { button = $0 }
+        .simultaneousGesture(DragGesture(minimumDistance: 0, coordinateSpace: .global).onChanged { touch = $0.location })
+        .accessibilityIdentifier("deposit-continue")
     }
 
     static func qr(_ text: String) -> UIImage? {
@@ -378,8 +421,108 @@ struct DepositPage: View {
             self.error = UserError.classify("load your deposits", error)
         }
     }
+}
 
-    /// The Wallet page's link (`WalletPage.setPayable`), from here.
+/// The amount, typed on keys drawn here: a system text field cannot go through the wave.
+struct DepositKeypad: View {
+    @Environment(\.theme) private var theme
+    @Binding var amount: String
+
+    /// `amount` after `key` ("0"–"9", "." or "⌫"): one separator, nine decimals (a rao),
+    /// twelve characters, no leading zeros.
+    static func press(_ key: String, on amount: String) -> String {
+        switch key {
+        case "⌫": return String(amount.dropLast())
+        case ".": return amount.contains(".") ? amount : (amount.isEmpty ? "0." : amount + ".")
+        default:
+            if amount == "0" { return key }
+            if amount.count >= 12 { return amount }
+            if let dot = amount.firstIndex(of: "."), amount.distance(from: dot, to: amount.endIndex) > 9 { return amount }
+            return amount + key
+        }
+    }
+
+    var body: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 3), spacing: 4) {
+            ForEach(["1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "0", "⌫"], id: \.self) { key in
+                Button {
+                    Haptics.pick()
+                    amount = Self.press(key, on: amount)
+                } label: {
+                    Group {
+                        if key == "⌫" {
+                            Image(systemName: "delete.left").font(.system(size: 22, weight: .regular))
+                        } else {
+                            Text(key).font(.system(size: 28, weight: .medium, design: .rounded))
+                        }
+                    }
+                    .foregroundStyle(theme.text)
+                    .frame(maxWidth: .infinity, minHeight: 58)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(key == "⌫" ? "Delete" : key == "." ? "Decimal point" : key)
+            }
+        }
+        .accessibilityIdentifier("deposit-keypad")
+    }
+}
+
+/// Add credits › clock: the wallet deposits are credited from, and the deposits so far.
+struct DepositWalletPage: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.theme) private var theme
+    @Binding var info: DepositInfo?
+    let reload: () async -> Void
+    @State private var linking = false
+    @State private var confirmUnlink = false
+    @State private var error: UserError?
+    @State private var errorDetailsOpen = false
+
+    var body: some View {
+        SettingsPage(title: "Wallet and deposits") {
+            if let error {
+                ErrorNote(id: "deposit-wallet-error", error: error, detailsOpen: $errorDetailsOpen)
+            }
+            if let info {
+                wallet(info)
+                if !info.deposits.isEmpty {
+                    SettingsGroup(header: "Deposits") {
+                        ForEach(Array(info.deposits.enumerated()), id: \.offset) { _, deposit in
+                            PaneRow(title: deposit.sent, subtitle: deposit.status.rawValue, value: deposit.usd.map(DepositInfo.dollars))
+                                .accessibilityElement(children: .combine)
+                        }
+                    }
+                    .accessibilityIdentifier("deposit-list")
+                    // `ARBOS_SETTINGS_SCROLL=deposits` lands here (rig).
+                    .id("deposits")
+                }
+            }
+        }
+        .confirm(DepositPage.unlinkConfirm, isPresented: $confirmUnlink, perform: unlink)
+    }
+
+    @ViewBuilder private func wallet(_ info: DepositInfo) -> some View {
+        let exchange = "A deposit sent from an exchange can't be credited automatically."
+        if let linked = info.linked {
+            SettingsGroup(footer: "Send from this wallet and the deposit is credited to you. \(exchange)") {
+                SettingsValueRow("Linked wallet", value: WalletPage.short(linked))
+                SettingsActionRow(title: linking ? "Unlinking…" : "Unlink wallet", destructive: true, disabled: linking) { confirmUnlink = true }
+                    .accessibilityIdentifier("deposit-unlink")
+            }
+        } else {
+            SettingsGroup(footer: "A deposit is credited to whoever linked the wallet it was sent from, so link yours before you send. \(exchange)") {
+                if model.walletPhrase != nil {
+                    SettingsActionRow(title: linking ? "Linking…" : "Link my Arbos wallet", disabled: linking, action: link)
+                        .accessibilityIdentifier("deposit-link")
+                } else {
+                    SettingsActionRow(title: "Enter recovery phrase") { model.walletPrompt = .restore }
+                }
+            }
+        }
+    }
+
+    /// The Wallet page's link (`WalletPage.setPayable`), from here: private, for deposits only.
     private func link() {
         guard let phrase = model.walletPhrase, let me = model.user,
               let address = try? walletAddress(phrase: phrase) else { return }
@@ -388,7 +531,7 @@ struct DepositPage: View {
             do {
                 try await model.relay.linkWallet(address: address, proof: walletLinkProof(phrase: phrase, userId: me.id))
                 UserDefaults.standard.set(true, forKey: "walletPayable")
-                await load()
+                await reload()
             } catch {
                 self.error = UserError.classify("link your wallet", error)
             }
@@ -403,7 +546,7 @@ struct DepositPage: View {
             do {
                 try await model.relay.unlinkWallet()
                 UserDefaults.standard.set(false, forKey: "walletPayable")
-                await load()
+                await reload()
             } catch {
                 self.error = UserError.classify("unlink your wallet", error)
             }
@@ -488,17 +631,18 @@ struct DepositAssetSheet: View {
     }
 }
 
-/// Where to send it, and what became of it: the address, then the deposit arriving.
-struct DepositSendSheet: View {
+/// Where to send it, and what became of it: the address, then the deposit arriving. The far
+/// side of the wave from Continue, so nothing in it is a UIKit-backed view.
+struct DepositSend: View {
     @Environment(\.theme) private var theme
-    @Environment(\.dismiss) private var dismiss
     let info: DepositInfo
     let asset: DepositAsset
     let amount: String
     let worth: String
-    /// The deposit that came in while this sheet was open.
+    /// The deposit that came in while this screen was up.
     let arrived: DepositInfo.Deposit?
     @State private var copied = false
+    @State private var turning = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -506,11 +650,13 @@ struct DepositSendSheet: View {
                 .font(theme.font(22, weight: .semibold))
                 .foregroundStyle(theme.text)
                 .multilineTextAlignment(.center)
-                .padding(.top, 36)
+                .padding(.top, 12)
             Text(worth)
                 .font(theme.font(Theme.small))
                 .foregroundStyle(theme.muted)
                 .padding(.top, 4)
+
+            Spacer(minLength: 16)
 
             if let qr = DepositPage.qr(info.address) {
                 // Black on white with its quiet zone, in either theme: what a scanner needs.
@@ -518,7 +664,6 @@ struct DepositSendSheet: View {
                     .frame(width: 200, height: 200)
                     .padding(14)
                     .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color.white))
-                    .padding(.top, 28)
                     .accessibilityLabel("QR code of the deposit address")
             }
             // The whole address, never shortened: this is where the money goes. Two even lines:
@@ -555,7 +700,7 @@ struct DepositSendSheet: View {
                 .multilineTextAlignment(.center)
                 .padding(.top, 20)
 
-            Spacer(minLength: 20)
+            Spacer(minLength: 16)
 
             status
                 .font(theme.font(Theme.small, weight: .medium))
@@ -565,20 +710,21 @@ struct DepositSendSheet: View {
                 .animation(.snappy, value: arrived)
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("deposit-status")
-
-            Button("Done") { dismiss() }
-                .font(theme.font(Theme.body))
-                .foregroundStyle(theme.accent)
-                .frame(minHeight: 44)
-                .padding(.top, 8)
         }
         .padding(.horizontal, 24)
-        .padding(.bottom, 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(theme.bg.ignoresSafeArea())
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
+        .onAppear { turning = true }
         .onChange(of: arrived?.status) { _, now in if now == .credited { Haptics.send() } }
+    }
+
+    /// A drawn spinner: the system one is a UIKit view, which the wave cannot carry.
+    private var spinner: some View {
+        Circle()
+            .trim(from: 0.15, to: 1)
+            .stroke(theme.muted, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+            .frame(width: 16, height: 16)
+            .rotationEffect(.degrees(turning ? 360 : 0))
+            .animation(.linear(duration: 0.9).repeatForever(autoreverses: false), value: turning)
     }
 
     /// Nothing yet, seen on the network, credited, or held: one line, one mark.
@@ -586,12 +732,12 @@ struct DepositSendSheet: View {
         switch arrived?.status {
         case nil:
             HStack(spacing: 10) {
-                ProgressView()
+                spinner
                 Text("Waiting for your deposit").foregroundStyle(theme.muted)
             }
         case .waiting:
             HStack(spacing: 10) {
-                ProgressView()
+                spinner
                 Text("Received. Adding credits").foregroundStyle(theme.text)
             }
         case .credited:
