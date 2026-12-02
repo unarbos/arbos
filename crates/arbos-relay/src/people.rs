@@ -150,6 +150,62 @@ fn rate_limited(retry_s: i64) -> Response {
     r
 }
 
+/// A direct chat nobody has written in yet is its opener's alone: the other person does not
+/// list it, is not told of it and cannot be rung in it until a first message lands or they
+/// took an invite into it — what every messenger does with a chat a stranger opens. Read from
+/// the room, not stored, so a chat opened before this rule is held to it too.
+/// Ceiling: a chat its members read on the homeserver (`people_native_room`) keeps its
+/// messages where the relay does not count them, so it always reads as started; holding those
+/// back means leaving the other person an invite there until the first event.
+pub(crate) fn dm_unstarted(state: &AppState, cm: &ChatWithMembers) -> bool {
+    cm.chat.kind == "dm"
+        && matches!(state.db.room_activity(&room_of(&cm.chat.id)), Ok((0, _)))
+        && crate::matrix::people_native_room(state, cm).is_none()
+        && !state.db.invite_accepted_into(&cm.chat.id).unwrap_or(true)
+}
+
+/// A new DM between two people, both members at once, counted against the opener's day.
+fn create_dm(state: &AppState, me: &str, other_id: &str) -> Result<PeopleChat, Box<Response>> {
+    let limit = if young_account(state, me) {
+        NEW_CHATS_PER_DAY / 2
+    } else {
+        NEW_CHATS_PER_DAY
+    };
+    let today = crate::proxy::start_of_utc_day_ms();
+    if state.db.people_chats_created_since(me, today).unwrap_or(0) >= limit {
+        return Err(Box::new(rate_limited(
+            ((today + 86_400_000 - now_ms()) / 1000).max(1),
+        )));
+    }
+    let db_error = |e: anyhow::Error| {
+        Box::new(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db",
+            e.to_string(),
+        ))
+    };
+    let chat = PeopleChat {
+        id: ulid(),
+        kind: "dm".into(),
+        created_by: me.to_owned(),
+        created_at: now_ms(),
+        title: None,
+        image_key: None,
+        avatar_leaf: None,
+        avatar_leaf_color: None,
+        description: None,
+    };
+    state.db.insert_people_chat(&chat).map_err(db_error)?;
+    for uid in [me, other_id] {
+        state
+            .db
+            .add_member(&chat.id, &format!("user:{uid}"), "owner", me, &json!({}))
+            .map_err(db_error)?;
+    }
+    state.matrix.touch_chat(state, &chat.id, None);
+    Ok(chat)
+}
+
 /// May `adder` put `target` into a people group under the target's `group_add` privacy?
 fn may_add_to_group(state: &AppState, adder: &str, target: &str) -> bool {
     match state.db.group_add_policy(target).as_deref() {
@@ -1189,7 +1245,8 @@ pub struct DmBody {
     pub handle: String,
 }
 
-/// `POST /chats/dm {"handle"}` → the DM with that person (existing or new; opens for both).
+/// `POST /chats/dm {"handle"}` → the DM with that person (existing or new). A new one is the
+/// caller's alone until its first message (`dm_unstarted`).
 pub async fn dm_create(
     State(state): State<AppState>,
     principal: Principal,
@@ -1231,56 +1288,20 @@ pub async fn dm_create(
             Err(r) => *r,
         };
     }
-    let limit = if young_account(&state, &me) {
-        NEW_CHATS_PER_DAY / 2
-    } else {
-        NEW_CHATS_PER_DAY
+    // The other person hears of it with the first message (`dm_unstarted`), not now.
+    let chat = match create_dm(&state, &me, &other_id) {
+        Ok(c) => c,
+        Err(r) => return *r,
     };
-    let today = crate::proxy::start_of_utc_day_ms();
-    if state.db.people_chats_created_since(&me, today).unwrap_or(0) >= limit {
-        return rate_limited(((today + 86_400_000 - now_ms()) / 1000).max(1));
-    }
-    let chat = PeopleChat {
-        id: ulid(),
-        kind: "dm".into(),
-        created_by: me.clone(),
-        created_at: now_ms(),
-        title: None,
-        image_key: None,
-        avatar_leaf: None,
-        avatar_leaf_color: None,
-        description: None,
-    };
-    if let Err(e) = state.db.insert_people_chat(&chat) {
-        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "db", e.to_string());
-    }
-    for uid in [&me, &other_id] {
-        if let Err(e) =
-            state
-                .db
-                .add_member(&chat.id, &format!("user:{uid}"), "owner", &me, &json!({}))
-        {
-            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "db", e.to_string());
-        }
-    }
-    let _ = state.db.push_user_event(
-        &other_id,
-        &PushEventDto::PeopleChatCreated(PeopleChatCreatedPayloadDto {
-            chat_id: chat.id.clone(),
-            by: format!("user:{me}"),
-            by_handle: handle_of(&state, &me),
-        }),
-        Some(&chat.id),
-    );
     tracing::info!(chat = %chat.id, %me, other = %other_id, "dm opened");
-    state.matrix.touch_chat(&state, &chat.id, None);
     match load_chat(&state, &chat.id) {
         Ok(cm) => Json(chat_json(&state, &cm, &me, &device)).into_response(),
         Err(r) => *r,
     }
 }
 
-/// `GET /chats` — my people chats, newest activity first; hidden-on-this-device ones excluded.
+/// `GET /chats` — my people chats, newest activity first; hidden-on-this-device ones and DMs
+/// someone else opened and has not written in (`dm_unstarted`) excluded.
 pub async fn chats_list(State(state): State<AppState>, principal: Principal) -> Response {
     let me = match user_of(&principal) {
         Ok(u) => u,
@@ -1299,6 +1320,7 @@ pub async fn chats_list(State(state): State<AppState>, principal: Principal) -> 
                 .read_mark(&cm.chat.id, &device)
                 .map(|(_, hidden)| hidden)
                 .unwrap_or(false)
+                && (cm.chat.created_by == me || !dm_unstarted(&state, cm))
         })
         .collect();
     let profiles = ChatProfiles::load(&state, &visible, &me);
@@ -3505,31 +3527,10 @@ pub async fn invite_create(
                         "this person is not available",
                     );
                 }
-                let chat = PeopleChat {
-                    id: ulid(),
-                    kind: "dm".into(),
-                    created_by: me.clone(),
-                    created_at: now_ms(),
-                    title: None,
-                    image_key: None,
-                    avatar_leaf: None,
-                    avatar_leaf_color: None,
-                    description: None,
-                };
-                if let Err(e) = state.db.insert_people_chat(&chat) {
-                    return api_error(StatusCode::INTERNAL_SERVER_ERROR, "db", e.to_string());
+                match create_dm(&state, &me, &other_id) {
+                    Ok(c) => c,
+                    Err(r) => return *r,
                 }
-                for uid in [&me, &other_id] {
-                    let _ = state.db.add_member(
-                        &chat.id,
-                        &format!("user:{uid}"),
-                        "owner",
-                        &me,
-                        &json!({}),
-                    );
-                }
-                state.matrix.touch_chat(&state, &chat.id, None);
-                chat
             }
         };
         ("dm", chat.id)
@@ -6242,6 +6243,123 @@ mod read_cursor_tests {
 }
 
 #[cfg(test)]
+mod dm_unstarted_tests {
+    use super::tests_support::person;
+    use super::*;
+    use crate::state::test_support::test_state;
+    use crate::state::AuthMode;
+
+    async fn listed(state: &AppState, dev: &Principal) -> Vec<String> {
+        let r = chats_list(State(state.clone()), dev.clone()).await;
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Vec<Value> = serde_json::from_slice(&body).unwrap();
+        v.iter()
+            .map(|c| c["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    async fn open(state: &AppState, dev: &Principal, handle: &str) -> (StatusCode, String) {
+        let r = dm_create(
+            State(state.clone()),
+            dev.clone(),
+            Json(DmBody {
+                handle: handle.into(),
+            }),
+        )
+        .await;
+        let status = r.status();
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+        (status, v["id"].as_str().unwrap_or_default().to_owned())
+    }
+
+    /// The hole this closes: one account opening an empty chat with everyone.
+    #[tokio::test]
+    async fn an_opened_dm_reaches_the_other_person_with_its_first_message() {
+        let state = test_state(AuthMode::Github);
+        let (alice, alice_dev) = person(&state, 9100);
+        let (bob, bob_dev) = person(&state, 9101);
+        let (status, chat) = open(&state, &alice_dev, "user9101").await;
+        assert_eq!(status, StatusCode::OK);
+
+        assert_eq!(
+            listed(&state, &alice_dev).await,
+            [chat.as_str()],
+            "the opener has it"
+        );
+        assert!(
+            listed(&state, &bob_dev).await.is_empty(),
+            "not listed for Bob"
+        );
+        let Principal::Device { id: bob_device, .. } = &bob_dev else {
+            unreachable!()
+        };
+        assert!(
+            state.db.take_user_pushes(bob_device).unwrap().is_empty(),
+            "and Bob is told nothing"
+        );
+        // Asking again hands back the same chat, from either side.
+        assert_eq!(open(&state, &alice_dev, "user9101").await.1, chat);
+        assert_eq!(open(&state, &bob_dev, "user9100").await.1, chat);
+
+        state
+            .db
+            .append_row(&room_of(&chat), "d", &ulid(), b"x")
+            .unwrap();
+        assert_eq!(
+            listed(&state, &bob_dev).await,
+            [chat],
+            "the first row shows it"
+        );
+        let _ = (alice, bob);
+    }
+
+    /// An invite link opens the same DM, so it counts against the same day, and the person
+    /// who took the link sees the chat they were invited into.
+    #[tokio::test]
+    async fn an_invite_is_counted_like_any_new_dm_and_taking_it_shows_the_chat() {
+        let state = test_state(AuthMode::Github);
+        let (alice, alice_dev) = person(&state, 9200);
+        let invite = |handle: String| {
+            invite_create(
+                State(state.clone()),
+                alice_dev.clone(),
+                Json(InviteBody {
+                    handle,
+                    chat_id: None,
+                    project_id: None,
+                }),
+            )
+        };
+        // A new account gets half the day's chats.
+        for n in 0..NEW_CHATS_PER_DAY / 2 {
+            person(&state, 9300 + n);
+            let r = invite(format!("user{}", 9300 + n)).await;
+            assert_eq!(r.status(), StatusCode::CREATED, "invite {n}");
+        }
+        let (bob, bob_dev) = person(&state, 9201);
+        assert_eq!(
+            invite("user9201".into()).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        let (carol, carol_dev) = person(&state, 9300);
+        let chat = state.db.dm_between(&alice, &carol).unwrap().unwrap().id;
+        assert!(listed(&state, &carol_dev).await.is_empty());
+        state
+            .db
+            .accept_invites_for_login("user9300", &carol)
+            .unwrap();
+        assert_eq!(listed(&state, &carol_dev).await, [chat]);
+        let _ = (bob, bob_dev);
+    }
+}
+
+#[cfg(test)]
 mod create_group_tests {
     //! `POST /chats {kind: group}`: a group of my agents alone is a group; a group of nobody
     //! is not; a foreign agent fails before anything is written.
@@ -7139,6 +7257,16 @@ pub(crate) mod tests_support {
                 .expect("member");
         }
         chat.id
+    }
+
+    /// A DM with a first row in it: the other person lists it and can be rung.
+    pub fn started_dm(state: &AppState, a: &str, b: &str) -> String {
+        let chat = dm(state, a, b);
+        state
+            .db
+            .append_row(&super::room_of(&chat), "d", &ulid(), b"x")
+            .expect("row");
+        chat
     }
 
     pub fn project_of(state: &AppState, owner: &str, name: &str) -> String {

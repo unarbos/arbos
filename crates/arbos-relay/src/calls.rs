@@ -621,6 +621,16 @@ async fn start_or_join(
     if !is_member(state, &chat, &me) {
         return api_error(StatusCode::FORBIDDEN, "not_member", "not in this chat");
     }
+    // Nobody is rung in a DM they have not been shown yet.
+    if chat.project_id.is_none()
+        && people::load_chat(state, &chat.chat_id).is_ok_and(|cm| people::dm_unstarted(state, &cm))
+    {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "not_started",
+            "send a message first, then call",
+        );
+    }
     let kind = match body.kind.as_deref().unwrap_or("voice") {
         "voice" => "voice",
         "video" => "video",
@@ -1319,7 +1329,7 @@ mod tests {
     use arbos_core::api::PushItemDto;
 
     use super::*;
-    use crate::people::tests_support::{dm, person, project_of};
+    use crate::people::tests_support::{dm, person, project_of, started_dm};
     use crate::state::test_support::test_state;
     use crate::state::AuthMode;
 
@@ -1546,6 +1556,26 @@ mod tests {
         );
     }
 
+    /// A DM someone opened and never wrote in rings nobody (`people::dm_unstarted`).
+    #[tokio::test]
+    async fn an_unstarted_dm_rings_nobody() {
+        let mut state = test_state(AuthMode::Github);
+        with_livekit(&mut state);
+        let (alice, alice_dev) = person(&state, 1);
+        let (bob, _) = person(&state, 2);
+        let chat = dm(&state, &alice, &bob);
+        let r = start_people_call(
+            State(state.clone()),
+            alice_dev,
+            Path(chat.clone()),
+            HeaderMap::new(),
+            None,
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert!(state.db.active_call_in_chat(&chat).unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn members_only_and_join_existing() {
         let mut state = test_state(AuthMode::Github);
@@ -1553,7 +1583,7 @@ mod tests {
         let (alice, alice_dev) = person(&state, 1);
         let (bob, bob_dev) = person(&state, 2);
         let (_carol, carol_dev) = person(&state, 3);
-        let chat = dm(&state, &alice, &bob);
+        let chat = started_dm(&state, &alice, &bob);
 
         // A stranger cannot start, see, or join.
         let r = start_people_call(
@@ -1835,7 +1865,7 @@ mod tests {
         with_livekit(&mut state);
         let (alice, alice_dev) = person(&state, 1);
         let (bob, bob_dev) = person(&state, 2);
-        let chat = dm(&state, &alice, &bob);
+        let chat = started_dm(&state, &alice, &bob);
         let v = body_json(
             start_people_call(
                 State(state.clone()),
@@ -1925,7 +1955,7 @@ mod tests {
         with_livekit(&mut state);
         let (alice, alice_dev) = person(&state, 1);
         let (bob, bob_dev) = person(&state, 2);
-        let chat = dm(&state, &alice, &bob);
+        let chat = started_dm(&state, &alice, &bob);
         let Principal::Device { id: bob_device, .. } = &bob_dev else {
             unreachable!()
         };
@@ -1969,7 +1999,7 @@ mod tests {
         let (bob, bob_dev) = person(&state, 2);
         let (carol, carol_dev) = person(&state, 3);
         // A three-person chat: Bob's phone is live and has a VoIP token; Carol is dark.
-        let chat = dm(&state, &alice, &bob);
+        let chat = started_dm(&state, &alice, &bob);
         state
             .db
             .add_member(
@@ -2097,7 +2127,7 @@ mod tests {
         let state = test_state(AuthMode::Github);
         let (alice, alice_dev) = person(&state, 1);
         let (bob, _) = person(&state, 2);
-        let chat = dm(&state, &alice, &bob);
+        let chat = started_dm(&state, &alice, &bob);
         let r = start_people_call(
             State(state.clone()),
             alice_dev,
