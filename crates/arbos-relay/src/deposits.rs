@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS chain_deposits (
   block_hash TEXT NOT NULL, event_index INTEGER NOT NULL, block INTEGER NOT NULL,
   from_address TEXT NOT NULL, rao INTEGER NOT NULL, held INTEGER NOT NULL DEFAULT 0,
   seen_at INTEGER NOT NULL, user_id TEXT, usd REAL, tao_usd REAL, credited_at INTEGER,
-  netuid INTEGER, alpha INTEGER, payee TEXT,
+  netuid INTEGER, alpha INTEGER, payee TEXT, extrinsic INTEGER,
   PRIMARY KEY (block_hash, event_index)
 );
 -- A user's own deposit address, `<root>/arbos/deposit/<user id>`: kept so the watcher can tell
@@ -147,8 +147,8 @@ impl crate::db::Db {
             for d in deposits {
                 tx.execute(
                     "INSERT OR IGNORE INTO chain_deposits
-                       (block_hash, event_index, block, from_address, rao, held, seen_at, netuid, alpha, payee)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5 > ?6 OR ?8, ?7, ?9, ?10, ?11)",
+                       (block_hash, event_index, block, from_address, rao, held, seen_at, netuid, alpha, payee, extrinsic)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5 > ?6 OR ?8, ?7, ?9, ?10, ?11, ?12)",
                     params![
                         hash,
                         d.index,
@@ -160,7 +160,8 @@ impl crate::db::Db {
                         d.thin,
                         d.stake.map(|s| s.0),
                         d.stake.map(|s| s.1 as i64),
-                        d.payee
+                        d.payee,
+                        d.extrinsic
                     ],
                 )?;
             }
@@ -252,7 +253,7 @@ impl crate::db::Db {
     fn deposits_of(&self, user_id: &str, linked: Option<&str>) -> anyhow::Result<Vec<Value>> {
         self.with(|c| {
             c.prepare(
-                "SELECT block, rao, usd, credited_at, credited_at IS NULL AND held, netuid, alpha
+                "SELECT block, rao, usd, credited_at, credited_at IS NULL AND held, netuid, alpha, extrinsic
                  FROM chain_deposits
                  WHERE user_id = ?1 OR (credited_at IS NULL AND (payee = ?1 OR (payee IS NULL AND from_address = ?2)))
                  ORDER BY block DESC, event_index DESC LIMIT 50",
@@ -263,6 +264,7 @@ impl crate::db::Db {
                     "usd": r.get::<_, Option<f64>>(2)?, "credited_at": r.get::<_, Option<i64>>(3)?,
                     "held": r.get::<_, bool>(4)?,
                     "netuid": r.get::<_, Option<i64>>(5)?, "alpha": r.get::<_, Option<i64>>(6)?,
+                    "extrinsic": r.get::<_, Option<i64>>(7)?,
                 }))
             })?
             .collect()
@@ -469,9 +471,76 @@ where
     Ok(v)
 }
 
-/// The subnets a person can pay with, deepest pool first: `{netuid, name, price_tao}` from
-/// Backprop's pools and names. A subnet with no name set is "Subnet N".
-fn subnet_list(pools: &Value, names: &Value) -> Vec<Value> {
+/// `SubtensorModule.TokenSymbol`'s storage prefix: twox128 of the pallet, then of the item. Its
+/// key ends in the netuid (identity hasher, `u16` little-endian), its value is SCALE bytes.
+const TOKEN_SYMBOL_PREFIX: &str =
+    "0x658faa385070e074c85bf6b568cf05551d2b1576e38a35d8562cbcdfc8db1277";
+
+/// Every subnet's token symbol (α, ש, …) from the chain, by netuid. Two requests: the keys,
+/// then their values at one block. A symbol that is empty, long or not text is left out.
+async fn token_symbols(state: &AppState) -> anyhow::Result<std::collections::HashMap<u64, String>> {
+    let rpc = |method: &'static str, params: Value| async move {
+        let reply: Value = state
+            .http
+            .post(&state.cfg.chain_rpc)
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }))
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        anyhow::ensure!(reply["error"].is_null(), "{method}: {}", reply["error"]);
+        anyhow::Ok(reply["result"].clone())
+    };
+    let keys = rpc(
+        "state_getKeysPaged",
+        json!([TOKEN_SYMBOL_PREFIX, 1000, null]),
+    )
+    .await?;
+    let changes = rpc("state_queryStorageAt", json!([keys])).await?;
+    let mut out = std::collections::HashMap::new();
+    for pair in changes[0]["changes"].as_array().into_iter().flatten() {
+        let (Some(key), Some(value)) = (pair[0].as_str(), pair[1].as_str()) else {
+            continue;
+        };
+        let (Ok(key), Ok(value)) = (
+            hex::decode(key.trim_start_matches("0x")),
+            hex::decode(value.trim_start_matches("0x")),
+        ) else {
+            continue;
+        };
+        if let Some((netuid, symbol)) = token_symbol(&key, &value) {
+            out.insert(netuid, symbol);
+        }
+    }
+    Ok(out)
+}
+
+/// One `TokenSymbol` entry: the netuid in the key's last two bytes, the symbol a SCALE byte
+/// string of up to 63 bytes (one-byte length). Text of at most four characters, else nothing.
+fn token_symbol(key: &[u8], value: &[u8]) -> Option<(u64, String)> {
+    let netuid = u16::from_le_bytes(key.get(32..34)?.try_into().ok()?);
+    let (&len, rest) = value.split_first()?;
+    // A length past 63 bytes uses a longer prefix: no symbol is that long.
+    if len & 0b11 != 0 {
+        return None;
+    }
+    let symbol = std::str::from_utf8(rest.get(..(len >> 2) as usize)?)
+        .ok()?
+        .trim();
+    let ok = (1..=4).contains(&symbol.chars().count()) && !symbol.chars().any(char::is_control);
+    ok.then(|| (netuid as u64, symbol.to_owned()))
+}
+
+/// The subnets a person can pay with, deepest pool first: `{netuid, name, symbol, price_tao}`
+/// from Backprop's pools and names, and the chain's token symbols. A subnet with no name set is
+/// "Subnet N"; one with no symbol has `symbol: null`.
+fn subnet_list(
+    pools: &Value,
+    names: &Value,
+    symbols: &std::collections::HashMap<u64, String>,
+) -> Vec<Value> {
     let name = |netuid: u64| {
         names
             .as_array()
@@ -497,7 +566,8 @@ fn subnet_list(pools: &Value, names: &Value) -> Vec<Value> {
             let depth = p["tao_reserve"].as_f64().unwrap_or(0.0);
             Some((
                 depth,
-                json!({ "netuid": netuid, "name": name(netuid), "price_tao": price }),
+                json!({ "netuid": netuid, "name": name(netuid), "symbol": symbols.get(&netuid),
+                        "price_tao": price }),
             ))
         })
         .collect();
@@ -558,7 +628,17 @@ pub async fn subnets(State(state): State<AppState>, principal: Principal) -> Res
             backprop(&state, "/pools"),
             backprop(&state, "/subnets/identity")
         )?;
-        Ok(json!(subnet_list(&pools, &names)))
+        // Symbols change rarely and come from a public node that limits requests: an hour.
+        // Without them the list still loads, and the app shows numbers.
+        let symbols = cached("symbols".into(), Duration::from_secs(3600), async {
+            Ok(json!(token_symbols(&state).await?))
+        })
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "deposits: subnet symbols"))
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+        Ok(json!(subnet_list(&pools, &names, &symbols)))
     });
     match list.await {
         Ok(subnets) => Json(json!({ "subnets": subnets })).into_response(),
@@ -623,6 +703,27 @@ mod tests {
     use super::*;
     use crate::state::{test_support::test_state, AuthMode};
 
+    /// Live: the chain's token symbols, from an archive node.
+    /// `ARBOS_CHAIN_RPC=https://archive.chain.opentensor.ai cargo test -p arbos-relay live_symbols -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "needs the network"]
+    async fn live_symbols_are_read_from_the_chain() {
+        let mut state = test_state(AuthMode::Github);
+        let mut cfg = (*state.cfg).clone();
+        cfg.chain_rpc = std::env::var("ARBOS_CHAIN_RPC").unwrap();
+        state.cfg = std::sync::Arc::new(cfg);
+        let symbols = token_symbols(&state).await.unwrap();
+        println!(
+            "{} symbols; 1 {:?}, 51 {:?}, 64 {:?}",
+            symbols.len(),
+            symbols.get(&1),
+            symbols.get(&51),
+            symbols.get(&64)
+        );
+        assert_eq!(symbols.get(&1).map(String::as_str), Some("α"));
+        assert!(symbols.len() > 100);
+    }
+
     /// Live: Backprop lists subnets with names and quotes a sale.
     /// `ARBOS_BACKPROP_API_KEY=... cargo test -p arbos-relay live_backprop -- --ignored --nocapture`
     #[tokio::test]
@@ -637,7 +738,7 @@ mod tests {
             backprop(&state, "/subnets/identity")
         )
         .unwrap();
-        let list = subnet_list(&pools, &names);
+        let list = subnet_list(&pools, &names, &Default::default());
         println!("{} subnets, deepest {}", list.len(), list[0]);
         assert!(list.len() > 50 && list.iter().any(|s| s["netuid"] == 64));
         let small = backprop(
@@ -669,13 +770,33 @@ mod tests {
         ]);
         let names =
             json!([{"netuid": 64, "subnet_name": " Chutes "}, {"netuid": 1, "subnet_name": ""}]);
+        let symbols = std::collections::HashMap::from([(64, "ش".to_owned())]);
         assert_eq!(
-            subnet_list(&pools, &names),
+            subnet_list(&pools, &names, &symbols),
             [
-                json!({"netuid": 64, "name": "Chutes", "price_tao": 0.058}),
-                json!({"netuid": 1, "name": "Subnet 1", "price_tao": 0.005}),
+                json!({"netuid": 64, "name": "Chutes", "symbol": "ش", "price_tao": 0.058}),
+                json!({"netuid": 1, "name": "Subnet 1", "symbol": null, "price_tao": 0.005}),
             ]
         );
+    }
+
+    #[test]
+    fn a_token_symbol_is_read_from_its_storage_entry_and_junk_is_left_out() {
+        let key = |netuid: u16| [vec![0u8; 32], netuid.to_le_bytes().to_vec()].concat();
+        let value = |s: &str| [vec![(s.len() as u8) << 2], s.as_bytes().to_vec()].concat();
+        assert_eq!(
+            token_symbol(&key(51), &value("ת")),
+            Some((51, "ת".to_owned()))
+        );
+        assert_eq!(
+            token_symbol(&key(1), &value("α")),
+            Some((1, "α".to_owned()))
+        );
+        assert_eq!(token_symbol(&key(2), &value("")), None);
+        assert_eq!(token_symbol(&key(2), &value("TOOLONG")), None);
+        assert_eq!(token_symbol(&key(2), &value("\u{7}")), None);
+        assert_eq!(token_symbol(&key(2), &[0xff, 0xfe]), None);
+        assert_eq!(token_symbol(&[0; 33], &value("α")), None);
     }
 
     #[test]
@@ -709,6 +830,7 @@ mod tests {
             rao,
             stake: None,
             thin: false,
+            extrinsic: Some(index),
             payee: None,
         }
     }
