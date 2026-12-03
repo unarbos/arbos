@@ -97,6 +97,9 @@ pub struct Deposit {
     pub stake: Option<(u16, u64)>,
     /// Stake whose sale would move its pool's price too far: never credited from here.
     pub thin: bool,
+    /// The extrinsic it was made in, by its position in the block: with the block number, how
+    /// an explorer names the transaction (`<block>-<extrinsic>`).
+    pub extrinsic: Option<u32>,
     /// The user whose own deposit address it arrived at. `None`: it arrived at the treasury,
     /// and is for whoever linked the address it came from.
     pub payee: Option<String>,
@@ -254,6 +257,7 @@ impl Chain {
                         rao,
                         stake: None,
                         thin: false,
+                        extrinsic: kinds[i].0,
                         payee: None,
                     },
                 ));
@@ -298,7 +302,7 @@ impl Chain {
         let kinds: Vec<_> = stake.iter().map(|&(x, _, ev)| (x, ev)).collect();
         for (i, alpha) in stake_transfers(&kinds) {
             let (
-                _,
+                extrinsic,
                 index,
                 Stake::Transferred {
                     from, to, netuid, ..
@@ -319,6 +323,7 @@ impl Chain {
                         rao: 0,
                         stake: Some((netuid, alpha)),
                         thin: false,
+                        extrinsic,
                         payee: None,
                     },
                 ));

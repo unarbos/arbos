@@ -775,6 +775,11 @@ impl Db {
         let _ = c.execute("ALTER TABLE chain_deposits ADD COLUMN alpha INTEGER", []);
         // Personal deposit addresses (additive): the user whose own address a deposit reached.
         let _ = c.execute("ALTER TABLE chain_deposits ADD COLUMN payee TEXT", []);
+        // The extrinsic a deposit was made in (additive): how an explorer links to it.
+        let _ = c.execute(
+            "ALTER TABLE chain_deposits ADD COLUMN extrinsic INTEGER",
+            [],
+        );
         c.execute_batch(crate::agent_messages::SCHEMA)?;
         crate::db_secrets::migrate_secrets(&c);
         crate::shell_grants::ensure_schema(&c);
