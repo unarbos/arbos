@@ -488,6 +488,7 @@ struct DepositKeypad: View {
 struct DepositWalletPage: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.theme) private var theme
+    @Environment(\.openURL) private var openURL
     @Binding var info: DepositInfo?
     let reload: () async -> Void
     @State private var linking = false
@@ -510,8 +511,18 @@ struct DepositWalletPage: View {
                 } else {
                     SettingsGroup(header: "Deposits") {
                         ForEach(Array(info.deposits.enumerated()), id: \.offset) { _, deposit in
-                            PaneRow(title: deposit.sent, subtitle: deposit.status.rawValue, value: deposit.usd.map(DepositInfo.dollars))
-                                .accessibilityElement(children: .combine)
+                            let row = PaneRow(title: deposit.sent, subtitle: deposit.status.rawValue,
+                                              value: deposit.usd.map(DepositInfo.dollars), chevron: deposit.explorer != nil)
+                            // Tap a deposit to see its transaction on TaoMarketCap. One from before
+                            // the relay kept that has no link, and is a plain row, not a dimmed one.
+                            if let url = deposit.explorer {
+                                Button { openURL(url) } label: { row }
+                                    .buttonStyle(.plain)
+                                    .accessibilityElement(children: .combine)
+                                    .accessibilityHint("Opens the transaction on TaoMarketCap")
+                            } else {
+                                row.accessibilityElement(children: .combine)
+                            }
                         }
                     }
                     .accessibilityIdentifier("deposit-list")
@@ -583,7 +594,9 @@ private struct DepositBadge: View {
 
     var body: some View {
         Text(text)
-            .font(.system(size: text.count > 2 ? 12 : 15, weight: .semibold, design: .rounded))
+            .font(.system(size: text.count > 2 ? 12 : text.count == 2 ? 15 : 18, weight: .semibold, design: .rounded))
+            .minimumScaleFactor(0.6)
+            .lineLimit(1)
             .foregroundStyle(theme.text)
             .frame(width: 36, height: 36)
             // A badge on a card row, not a control: the page colour, so it reads against the card.
@@ -609,7 +622,8 @@ struct DepositAssetSheet: View {
                 if !found.isEmpty {
                     Section("Subnet alpha") {
                         ForEach(found) { subnet in
-                            row(.alpha(subnet), badge: "\(subnet.netuid)", detail: String(format: "%.4f τ", subnet.priceTao))
+                            row(.alpha(subnet), badge: subnet.symbol ?? "\(subnet.netuid)",
+                                detail: "SN\(subnet.netuid) · " + String(format: "%.4f τ", subnet.priceTao))
                         }
                     }
                 }
@@ -664,7 +678,6 @@ struct DepositSend: View {
     /// The deposit that came in while this screen was up.
     let arrived: DepositInfo.Deposit?
     @State private var copied = false
-    @State private var turning = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -733,7 +746,6 @@ struct DepositSend: View {
         }
         .padding(.horizontal, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear { turning = true }
         .onChange(of: arrived?.status) { _, now in if now == .credited { Haptics.send() } }
     }
 
@@ -747,13 +759,16 @@ struct DepositSend: View {
     }
 
     /// A drawn spinner: the system one is a UIKit view, which the wave cannot carry.
+    /// Turned by the clock, not by an animation: an animation begun as the view appeared did not
+    /// start inside the wave, which draws its sides as layers.
     private var spinner: some View {
-        Circle()
-            .trim(from: 0.15, to: 1)
-            .stroke(theme.muted, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-            .frame(width: 16, height: 16)
-            .rotationEffect(.degrees(turning ? 360 : 0))
-            .animation(.linear(duration: 0.9).repeatForever(autoreverses: false), value: turning)
+        TimelineView(.animation) { context in
+            Circle()
+                .trim(from: 0.15, to: 1)
+                .stroke(theme.muted, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .frame(width: 16, height: 16)
+                .rotationEffect(.degrees(context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.9) / 0.9 * 360))
+        }
     }
 
     /// Nothing yet, seen on the network, credited, or held: one line, one mark.

@@ -93,10 +93,18 @@ struct DepositInfo: Decodable, Equatable {
         /// Stake, not TAO: its subnet and the alpha in 1e-9. `rao` is then its worth in TAO.
         var netuid: Int? = nil
         var alpha: Int64? = nil
+        /// The extrinsic it was made in, by position in its block; nil from an older relay.
+        var extrinsic: Int? = nil
 
         enum CodingKeys: String, CodingKey {
-            case block, rao, usd, held, netuid, alpha
+            case block, rao, usd, held, netuid, alpha, extrinsic
             case creditedAt = "credited_at"
+        }
+
+        /// The transaction on TaoMarketCap: `/extrinsics/<block>-<extrinsic, four digits>`.
+        var explorer: URL? {
+            guard let extrinsic, extrinsic >= 0, block > 0 else { return nil }
+            return URL(string: String(format: "https://taomarketcap.com/extrinsics/%lld-%04d", block, extrinsic))
         }
 
         enum Status: String {
@@ -170,18 +178,22 @@ struct DepositSubnet: Decodable, Equatable, Identifiable {
     let name: String
     /// One alpha in TAO, at the pool's price.
     let priceTao: Double
+    /// Its token's symbol on chain (α, ש, …); nil when the relay could not read it.
+    var symbol: String? = nil
 
     var id: Int { netuid }
 
     enum CodingKeys: String, CodingKey {
-        case netuid, name
+        case netuid, name, symbol
         case priceTao = "price_tao"
     }
 
-    /// Does a search for `text` find this subnet? By name, or by number ("64", "sn64").
+    /// Does a search for `text` find this subnet? By name, by number as it is typed ("6", "64",
+    /// "sn64"), or by its symbol.
     func matches(_ text: String) -> Bool {
         let q = text.trimmingCharacters(in: .whitespaces).lowercased()
-        return q.isEmpty || name.lowercased().contains(q) || "sn\(netuid)".contains(q) || "subnet \(netuid)".contains(q)
+        return q.isEmpty || name.lowercased().contains(q) || "\(netuid)".hasPrefix(q) || "sn\(netuid)".hasPrefix(q)
+            || "subnet \(netuid)".hasPrefix(q) || symbol == q
     }
 }
 
