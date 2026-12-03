@@ -68,12 +68,16 @@ final class DepositInfoTests: XCTestCase {
     }
 
     func testAnAssetNamesWhatToSendAndASubnetIsFoundByNameOrNumber() throws {
-        let chutes = try JSONDecoder().decode(DepositSubnet.self, from: Data(#"{"netuid":64,"name":"Chutes","price_tao":0.0585}"#.utf8))
+        let chutes = try JSONDecoder().decode(DepositSubnet.self, from: Data(#"{"netuid":64,"name":"Chutes","symbol":"ش","price_tao":0.0585}"#.utf8))
+        XCTAssertEqual(chutes.symbol, "ش")
+        // An older relay sends no symbol.
+        let plain = try JSONDecoder().decode(DepositSubnet.self, from: Data(#"{"netuid":64,"name":"Chutes","price_tao":0.0585}"#.utf8))
+        XCTAssertNil(plain.symbol)
         XCTAssertEqual(DepositAsset.tao.send("1.5"), "Send 1.5 τ")
         XCTAssertEqual(DepositAsset.alpha(chutes).send("40"), "Send 40 α on subnet 64")
         XCTAssertEqual([DepositAsset.tao.symbol, DepositAsset.alpha(chutes).symbol], ["τ", "α"])
-        for found in ["", "chu", "CHUTES", "64", "sn64", "subnet 64"] { XCTAssertTrue(chutes.matches(found), found) }
-        for missed in ["targon", "65", "sn4x"] { XCTAssertFalse(chutes.matches(missed), missed) }
+        for found in ["", "chu", "CHUTES", "6", "64", "sn64", "subnet 64", "ش"] { XCTAssertTrue(chutes.matches(found), found) }
+        for missed in ["targon", "65", "4", "sn4x", "α"] { XCTAssertFalse(chutes.matches(missed), missed) }
     }
 
     func testAQuoteDecodesWithOrWithoutAPrice() throws {
@@ -91,6 +95,19 @@ final class DepositInfoTests: XCTestCase {
         let shared = try info("[]")
         XCTAssertNil(shared.personal)
         XCTAssertFalse(shared.canReceive)
+    }
+
+    func testADepositLinksToItsTransactionOnTaoMarketCap() throws {
+        let i = try info(#"""
+        [{"block":9638328,"rao":1,"usd":null,"credited_at":null,"held":false,"extrinsic":9},
+         {"block":9638297,"rao":1,"usd":null,"credited_at":null,"held":false,"extrinsic":28},
+         {"block":3,"rao":1,"usd":null,"credited_at":null,"held":false}]
+        """#)
+        XCTAssertEqual(i.deposits.map { $0.explorer?.absoluteString }, [
+            "https://taomarketcap.com/extrinsics/9638328-0009",
+            "https://taomarketcap.com/extrinsics/9638297-0028",
+            nil,
+        ])
     }
 
     func testTheKeypadTypesAnAmountARaoCanHold() {
